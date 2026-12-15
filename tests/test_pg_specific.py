@@ -1336,3 +1336,61 @@ def test_precompute_processes_shown_channels_only(raw_orig, pg_backend):
         fig._fake_keypress("down")
         assert fig.mne.data.shape[0] == len(fig.mne.picks) == 5
     fig.close()
+
+
+def test_pg_overlay(raw_orig, pg_backend):
+    """Test plotting an overlaid Raw instance in the Qt browser."""
+    raw = raw_orig.copy().crop(0, 6).load_data()
+    if "overlay" not in raw.plot.__code__.co_varnames:
+        pytest.skip("Requires MNE-Python with Raw.plot(overlay=...) support")
+    overlay = raw.copy()
+    order = [1, 3, 4]
+    raw._data[1, 100:200] += 5e-11
+    raw._data[3] += 2e-11
+    overlay._data[3] += 6e-11
+
+    fig = raw.plot(
+        overlay=overlay, n_channels=3, duration=3.0, order=order, splash=False
+    )
+    assert len(fig.mne.traces) == len(fig.mne.overlay_traces) == 3
+    assert_allclose(
+        fig.mne.overlay_traces[1].get_ydata(), fig.mne.traces[1].get_ydata()
+    )
+    assert not np.allclose(
+        fig.mne.overlay_traces[0].get_ydata(), fig.mne.traces[0].get_ydata()
+    )
+
+    y_before = fig.mne.overlay_traces[0].get_ydata().copy()
+    fig._fake_keypress("+")
+    assert not np.allclose(fig.mne.overlay_traces[0].get_ydata(), y_before)
+    fig._fake_keypress("d")
+    assert not np.allclose(
+        fig.mne.overlay_traces[1].get_ydata(), fig.mne.traces[1].get_ydata()
+    )
+    fig._fake_keypress("d")
+    for key in ("b", "b", "down", "up", "right"):
+        fig._fake_keypress(key)
+        assert len(fig.mne.overlay_traces) == len(fig.mne.picks)
+    assert fig.mne.overlay_traces[0].get_xdata()[0] > 0
+
+    ov0 = fig.mne.overlay_traces[0]
+    fig._fake_click((ov0.get_xdata()[5], ov0.get_ydata()[5]), xform="data")
+    assert ov0.ch_name in fig.mne.info["bads"]
+    assert fig.mne.traces[0].isbad and ov0.isbad
+    assert overlay.info["bads"] == []
+    fig.close()
+    assert ov0.ch_name in raw.info["bads"]
+
+    raw_c = mne.io.RawArray(
+        np.tile([-100e-6, 0.0, 100e-6], (3, 100)),
+        mne.create_info(3, 100.0, "eeg"),
+        verbose="error",
+    )
+    fig_c = raw_c.plot(
+        overlay=raw_c.copy(), clipping="clamp", duration=1.0, splash=False
+    )
+    for tr in fig_c.mne.overlay_traces:
+        assert np.all(
+            (tr.get_ydata() >= tr.ypos - 0.5) & (tr.get_ydata() <= tr.ypos + 0.5)
+        )
+    fig_c.close()

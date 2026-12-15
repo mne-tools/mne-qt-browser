@@ -440,11 +440,14 @@ class Crosshair(InfiniteLine):
 class DataTrace(PlotCurveItem):
     """Graphics object for single data trace."""
 
-    def __init__(self, main, ch_idx, child_idx=None, parent_trace=None):
+    def __init__(
+        self, main, ch_idx, child_idx=None, parent_trace=None, *, is_overlay=False
+    ):
         super().__init__()
         self.weakmain = weakref.ref(main)
         self.mne = main.mne
         del main
+        self.is_overlay = is_overlay
 
         # Set clickable with small area around trace to make clicking easier
         self.setClickable(True, 12)
@@ -477,7 +480,8 @@ class DataTrace(PlotCurveItem):
 
         # Only for parent traces
         if self.parent_trace is None:
-            self.mne.traces.append(self)
+            traces = self.mne.overlay_traces if self.is_overlay else self.mne.traces
+            traces.append(self)
             self.child_traces = list()  # References to children
             self.trace_colors = None  # Colors of trace in viewrange
 
@@ -494,7 +498,7 @@ class DataTrace(PlotCurveItem):
         self.mne.plt.addItem(self)
 
         # Only for parent traces
-        if self.parent_trace is None:
+        if self.parent_trace is None and not self.is_overlay:
             self.zero_line = InfiniteLine(
                 pos=self._true_zero_ypos(),
                 angle=0,
@@ -510,9 +514,11 @@ class DataTrace(PlotCurveItem):
         self.mne.plt.removeItem(self)
         # Only for parent trace
         if self.parent_trace is None:
-            self.mne.traces.remove(self)
-            self.mne.plt.removeItem(self.zero_line)
-            self.zero_line.deleteLater()
+            traces = self.mne.overlay_traces if self.is_overlay else self.mne.traces
+            traces.remove(self)
+            if self.zero_line is not None:
+                self.mne.plt.removeItem(self.zero_line)
+                self.zero_line.deleteLater()
         self.deleteLater()
 
     @propagate_to_children
@@ -557,12 +563,23 @@ class DataTrace(PlotCurveItem):
 
         # Raw/ICA
         else:
-            if self.isbad:
+            primary_color = self.mne.ch_color_ref[self.ch_name]
+            if self.is_overlay:
+                zval = _Z_BAD_TRACE if self.isbad else self._get_zvalue()
+                self.setZValue(zval + 0.5)
+                if self.isbad:
+                    self.color = self.mne.ch_color_bad
+                else:
+                    # same rule as the matplotlib backend
+                    rgb = to_rgba_array(primary_color)[0, :3]
+                    is_red = np.allclose(rgb, (1.0, 0.0, 0.0), atol=0.4)
+                    self.color = "k" if is_red else "#d62728"
+            elif self.isbad:
                 self.setZValue(_Z_BAD_TRACE)
                 self.color = self.mne.ch_color_bad
             else:
                 self.setZValue(self._get_zvalue())
-                self.color = self.mne.ch_color_ref[self.ch_name]
+                self.color = primary_color
 
         self.setPen(self._trace_pen())
 
@@ -576,7 +593,8 @@ class DataTrace(PlotCurveItem):
         color = _get_color(self.color, self.mne.dark)
         if self.mne.butterfly:
             color.setAlphaF(_BUTTERFLY_ALPHA)
-        return self.mne.mkPen(color)
+        kwargs = dict(style=Qt.DashLine) if self.is_overlay else dict()
+        return self.mne.mkPen(color, **kwargs)
 
     def _get_zvalue(self):
         """Get the z-value of a good trace."""
@@ -668,7 +686,8 @@ class DataTrace(PlotCurveItem):
             skip = True
 
         self._apply_transform()
-        data = self.mne.data[self.range_idx]
+        src_data = self.mne.overlay_data if self.is_overlay else self.mne.data
+        data = src_data[self.range_idx]
         times = self.mne.times
 
         # Get decim-specific time if enabled
@@ -772,8 +791,11 @@ class DataTrace(PlotCurveItem):
 
                 self.mne.epoch_color_ref[pick, :] = new_ch_color
 
-            # Update trace color
-            self.update_color()
+            # Update trace color (including any paired overlay trace)
+            for tr in self.mne.traces + self.mne.overlay_traces:
+                if tr.ch_idx == self.ch_idx:
+                    tr.isbad = marked_bad
+                    tr.update_color()
             if self.mne.is_epochs:
                 self.update_data()
 

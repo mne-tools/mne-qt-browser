@@ -329,6 +329,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         self.mne.zscore_rgba = None
         # Container for traces
         self.mne.traces = list()
+        self.mne.overlay_traces = list()
         # Scale factor
         self.mne.scale_factor = 1
         # Factor of the scale factor that is due to butterfly mode
@@ -481,8 +482,11 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         self.mne.viewbox.sigResized.connect(self._update_label_positions)
 
         # Add traces
+        has_overlay = getattr(self.mne, "overlay", None) is not None
         for ch_idx in self.mne.picks:
             DataTrace(self, ch_idx)
+            if has_overlay:
+                DataTrace(self, ch_idx, is_overlay=True)
 
         # Initialize epochs grid
         if self.mne.is_epochs:
@@ -1036,7 +1040,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
             self._update_data()
 
         # Scale traces (by scaling the item, not the data)
-        for line in self.mne.traces:
+        for line in self.mne.traces + self.mne.overlay_traces:
             line.update_scale()
 
         # Update scalebars
@@ -1300,7 +1304,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
             self.mne.epoch_idx = np.arange(*boundary_idxs)
 
             # Update colors
-            for trace in self.mne.traces:
+            for trace in self.mne.traces + self.mne.overlay_traces:
                 trace.update_color()
 
             # Update vlines
@@ -1353,17 +1357,24 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         # Update scalebars
         self._update_scalebar_y_positions()
 
-        trace_idxs = {tr.ch_idx for tr in self.mne.traces}
-        off_traces = [tr for tr in self.mne.traces if tr.ch_idx not in self.mne.picks]
+        self._sync_traces(self.mne.traces)
+        if getattr(self.mne, "overlay", None) is not None:
+            self._sync_traces(self.mne.overlay_traces, is_overlay=True)
+
+        self._apply_view_transform()
+
+    def _sync_traces(self, traces, *, is_overlay=False):
+        trace_idxs = {tr.ch_idx for tr in traces}
+        off_traces = [tr for tr in traces if tr.ch_idx not in self.mne.picks]
         add_idxs = [p for p in self.mne.picks if p not in trace_idxs]
 
         # Update range_idx for traces which just shifted in y-position
         off_set = set(off_traces)
-        for trace in [tr for tr in self.mne.traces if tr not in off_set]:
+        for trace in [tr for tr in traces if tr not in off_set]:
             trace.update_range_idx()
 
         # Update number of traces
-        trace_diff = len(self.mne.picks) - len(self.mne.traces)
+        trace_diff = len(self.mne.picks) - len(traces)
 
         # Remove unnecessary traces
         if trace_diff < 0:
@@ -1378,7 +1389,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
             # Make copy to avoid skipping iteration
             idxs_copy = add_idxs.copy()
             for aidx in idxs_copy[:trace_diff]:
-                DataTrace(self, aidx)
+                DataTrace(self, aidx, is_overlay=is_overlay)
                 add_idxs.remove(aidx)
 
         # Update data of traces outside of yrange (reuse remaining trace items)
@@ -1386,8 +1397,6 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
             trace.set_ch_idx(ch_idx)
             trace.update_color()
             trace.update_data()
-
-        self._apply_view_transform()
 
     def _apply_view_transform(self):
         """Apply the ViewBox's pending transform before returning to the event loop.
@@ -1443,42 +1452,39 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
 
         # Apply downsampling
         if ds not in [None, 1]:
-            times = self.mne.times
-            data = self.mne.data
-            n_ch = data.shape[0]
+            times, self.mne.data = self._downsample_array(
+                self.mne.times, self.mne.data, ds
+            )
+            if getattr(self.mne, "overlay_data", None) is not None:
+                _, self.mne.overlay_data = self._downsample_array(
+                    self.mne.times, self.mne.overlay_data, ds
+                )
+            self.mne.times = times
 
-            if self.mne.ds_method == "subsample":
-                times = times[::ds]
-                data = data[:, ::ds]
-
-            elif self.mne.ds_method == "mean":
-                n = len(times) // ds
-                # start of x-values
-                # try to select a somewhat centered point
-                stx = ds // 2
-                times = times[stx : stx + n * ds : ds]
-                rs_data = data[:, : n * ds].reshape(n_ch, n, ds)
-                data = rs_data.mean(axis=2)
-
-            elif self.mne.ds_method == "peak":
-                n = len(times) // ds
-                # start of x-values
-                # try to select a somewhat centered point
-                stx = ds // 2
-
-                x1 = np.empty((n, 2))
-                x1[:] = times[stx : stx + n * ds : ds, np.newaxis]
-                times = x1.reshape(n * 2)
-
-                y1 = np.empty((n_ch, n, 2))
-                y2 = data[:, : n * ds].reshape((n_ch, n, ds))
-                y1[:, :, 0] = y2.max(axis=2)
-                y1[:, :, 1] = y2.min(axis=2)
-                # Alternate (max, min) / (min, max) per bin: triangle, not sawtooth
-                y1[:, 1::2] = y1[:, 1::2, ::-1]
-                data = y1.reshape((n_ch, n * 2))
-
-            self.mne.times, self.mne.data = times, data
+    def _downsample_array(self, times, data, ds):
+        n_ch = data.shape[0]
+        if self.mne.ds_method == "subsample":
+            return times[::ds], data[:, ::ds]
+        if self.mne.ds_method == "mean":
+            n = len(times) // ds
+            stx = ds // 2
+            return (
+                times[stx : stx + n * ds : ds],
+                data[:, : n * ds].reshape(n_ch, n, ds).mean(axis=2),
+            )
+        if self.mne.ds_method == "peak":
+            n = len(times) // ds
+            stx = ds // 2
+            x1 = np.empty((n, 2))
+            x1[:] = times[stx : stx + n * ds : ds, np.newaxis]
+            y1 = np.empty((n_ch, n, 2))
+            y2 = data[:, : n * ds].reshape((n_ch, n, ds))
+            y1[:, :, 0] = y2.max(axis=2)
+            y1[:, :, 1] = y2.min(axis=2)
+            # Alternate (max, min) / (min, max) per bin: triangle, not sawtooth
+            y1[:, 1::2] = y1[:, 1::2, ::-1]
+            return x1.reshape(n * 2), y1.reshape((n_ch, n * 2))
+        return times, data
 
     def _update_ds_status_label(self, ds, auto_ds):
         """Show/hide the status bar indicator for active downsampling."""
@@ -1534,6 +1540,8 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         # free it either. gc.collect() walks the entire heap, which is costly
         # wherever many browsers get built.
         self.mne.data_precomputed = False
+        if getattr(self.mne, "overlay", None) is not None:
+            return  # precompute is not supported with an overlay
         if all([hasattr(self.mne, st) for st in ["global_data", "global_times"]]):
             del self.mne.global_data, self.mne.global_times
 
@@ -1702,17 +1710,19 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         self.mne.decim_data[data_picks_mask] = self.mne.decim
 
         # Apply clipping
-        if self.mne.clipping == "clamp":
-            self.mne.data = np.clip(self.mne.data, -0.5, 0.5)
-        elif self.mne.clipping is not None:
-            # Written in place: whichever branch above ran hands us an array that is
-            # private to this call (the precompute branch allocates in ``data /
-            # norms``, and ``BrowserBase._process_data`` returns a picked, rescaled
-            # copy), so these NaNs cannot reach the instance's data or the
-            # precomputed buffer -- see ``test_clipping_leaves_source_data_intact``.
-            self.mne.data[
-                abs(self.mne.data * self.mne.scale_factor) > self.mne.clipping
-            ] = np.nan
+        for attr in ("data", "overlay_data"):
+            arr = getattr(self.mne, attr, None)
+            if arr is None:
+                continue
+            if self.mne.clipping == "clamp":
+                setattr(self.mne, attr, np.clip(arr, -0.5, 0.5))
+            elif self.mne.clipping is not None:
+                # Written in place: whichever branch above ran hands us an array that
+                # is private to this call (the precompute branch allocates in ``data /
+                # norms``, and ``BrowserBase._process_data`` returns a picked, rescaled
+                # copy), so these NaNs cannot reach the instance's data or the
+                # precomputed buffer -- see ``test_clipping_leaves_source_data_intact``.
+                arr[abs(arr * self.mne.scale_factor) > self.mne.clipping] = np.nan
 
         # Apply downsampling (if enabled)
         self._apply_downsampling()
@@ -2051,7 +2061,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         if butterfly_scale != self.mne.butterfly_scale:
             self.mne.scale_factor *= butterfly_scale / self.mne.butterfly_scale
             self.mne.butterfly_scale = butterfly_scale
-            for line in self.mne.traces:
+            for line in self.mne.traces + self.mne.overlay_traces:
                 line.update_scale()
         self._update_picks()
         self._update_data()
@@ -2096,7 +2106,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         self.mne.overview_bar.update_viewrange()
 
         # update ypos and color for butterfly mode
-        for trace in self.mne.traces:
+        for trace in self.mne.traces + self.mne.overlay_traces:
             trace.update_color()
             trace.update_ypos()
 
@@ -2283,7 +2293,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
 
     def _draw_traces(self):
         # Update data in traces (=drawing traces)
-        for trace in self.mne.traces:
+        for trace in self.mne.traces + self.mne.overlay_traces:
             # Update data
             trace.update_data()
 
@@ -2762,3 +2772,4 @@ def _init_browser(**kwargs):
 # TODO VERSION: signal to MNE-Python to use the newer scalebar checks. Can be removed
 # once MNE-Python requires mne-qt-browser >= 0.7.6
 _SCALEBARS_FIXED = True
+_SUPPORTS_OVERLAY = True
