@@ -566,7 +566,7 @@ class DataTrace(PlotCurveItem):
             primary_color = self.mne.ch_color_ref[self.ch_name]
             if self.is_overlay:
                 zval = _Z_BAD_TRACE if self.isbad else self._get_zvalue()
-                self.setZValue(zval + 0.5)
+                self.setZValue(zval - 0.5)
                 if self.isbad:
                     self.color = self.mne.ch_color_bad
                 else:
@@ -593,8 +593,7 @@ class DataTrace(PlotCurveItem):
         color = _get_color(self.color, self.mne.dark)
         if self.mne.butterfly:
             color.setAlphaF(_BUTTERFLY_ALPHA)
-        kwargs = dict(style=Qt.DashLine) if self.is_overlay else dict()
-        return self.mne.mkPen(color, **kwargs)
+        return self.mne.mkPen(color)
 
     def _get_zvalue(self):
         """Get the z-value of a good trace."""

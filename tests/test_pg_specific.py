@@ -1256,6 +1256,11 @@ def test_butterfly_scalebars(raw_orig, pg_backend):
     fig.test_mode = True
     _check_butterfly()
 
+    # Only the picked channel types get a row
+    fig = raw_orig.plot(picks="eeg", butterfly=True)
+    assert fig.mne.butterfly_type_order == ["eeg"]
+    assert fig.mne.ymax == 1.5
+
 
 def test_sensitivity_matches_scalebar(raw_orig, pg_backend):
     """Test that the reported sensitivity is the one actually drawn on screen."""

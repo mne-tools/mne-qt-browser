@@ -339,7 +339,9 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         self.mne.dpi = screen.physicalDotsPerInch()
         # Stores channel types for butterfly mode
         self.mne.butterfly_type_order = [
-            tp for tp in DATA_CH_TYPES_ORDER if tp in self.mne.ch_types
+            tp
+            for tp in DATA_CH_TYPES_ORDER
+            if tp in self.mne.ch_types[self.mne.ch_order]  # only picked types
         ]
         if self.mne.is_epochs:
             # Stores parameters for epochs
