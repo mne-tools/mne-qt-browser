@@ -41,8 +41,9 @@ _Z_SCALEBAR_TEXT = 102
 _Z_ANNOT_LABEL = 103
 
 # Butterfly mode overlays every channel of a type on one row; drawing the traces
-# slightly transparent lets the density of the overlap show through
+# thinner and slightly transparent lets the density of the overlap show through
 _BUTTERFLY_ALPHA = 0.75
+_BUTTERFLY_WIDTH = 0.5
 
 
 def propagate_to_children(method):  # noqa: D103
@@ -588,12 +589,13 @@ class DataTrace(PlotCurveItem):
 
         Butterfly mode stacks every channel of a type onto one row, where fully
         opaque traces render the overlap as a solid block; drawing them slightly
-        transparent lets the denser regions read as darker instead.
+        transparent and thinner lets the denser regions read as darker instead.
         """
         color = _get_color(self.color, self.mne.dark)
-        if self.mne.butterfly:
-            color.setAlphaF(_BUTTERFLY_ALPHA)
-        return self.mne.mkPen(color)
+        if not self.mne.butterfly:
+            return self.mne.mkPen(color)
+        color.setAlphaF(_BUTTERFLY_ALPHA)
+        return self.mne.mkPen(color, width=_BUTTERFLY_WIDTH)
 
     def _get_zvalue(self):
         """Get the z-value of a good trace."""

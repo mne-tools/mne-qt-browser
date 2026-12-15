@@ -1240,6 +1240,7 @@ def test_butterfly_scalebars(raw_orig, pg_backend):
         )
         # Traces are faded, so their overlap reads as density and not a solid block
         assert _trace_alphas(fig) == {round(255 * _BUTTERFLY_ALPHA)}
+        assert {trace.opts["pen"].widthF() for trace in fig.mne.traces} == {0.5}
 
     assert _trace_alphas(fig) == {255}
     fig._fake_keypress("b")
