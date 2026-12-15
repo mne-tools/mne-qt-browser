@@ -570,11 +570,9 @@ class DataTrace(PlotCurveItem):
                 if self.isbad:
                     self.color = self.mne.ch_color_bad
                 else:
-                    rgba = to_rgba_array(primary_color)[0, :3]
-                    is_red = any(
-                        np.allclose(rgba, c, atol=0.35)
-                        for c in ((0.839, 0.153, 0.157), (1.0, 0.0, 0.0))
-                    )
+                    # same rule as the matplotlib backend
+                    rgb = to_rgba_array(primary_color)[0, :3]
+                    is_red = np.allclose(rgb, (1.0, 0.0, 0.0), atol=0.4)
                     self.color = "k" if is_red else "#d62728"
             elif self.isbad:
                 self.setZValue(_Z_BAD_TRACE)
@@ -794,7 +792,7 @@ class DataTrace(PlotCurveItem):
                 self.mne.epoch_color_ref[pick, :] = new_ch_color
 
             # Update trace color (including any paired overlay trace)
-            for tr in self.mne.traces + getattr(self.mne, "overlay_traces", []):
+            for tr in self.mne.traces + self.mne.overlay_traces:
                 if tr.ch_idx == self.ch_idx:
                     tr.isbad = marked_bad
                     tr.update_color()

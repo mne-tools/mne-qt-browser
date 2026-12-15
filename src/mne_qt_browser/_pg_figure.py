@@ -262,7 +262,6 @@ class _PGMetaClass(type(QMainWindow), type(BrowserBase)):
 class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: ignore
     """A PyQtGraph-backend for 2D data browsing."""
 
-    _has_overlay = True
     gotClosed = Signal()
 
     @_safe_splash
@@ -1542,8 +1541,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         # wherever many browsers get built.
         self.mne.data_precomputed = False
         if getattr(self.mne, "overlay", None) is not None:
-            self.mne.enable_precompute = False
-            return
+            return  # precompute is not supported with an overlay
         if all([hasattr(self.mne, st) for st in ["global_data", "global_times"]]):
             del self.mne.global_data, self.mne.global_times
 
