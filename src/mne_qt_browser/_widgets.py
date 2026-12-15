@@ -495,7 +495,9 @@ class ChannelAxis(AxisItem):
             tick_strings = list(self.weakmain()._make_butterfly_selections_dict())
         elif self.mne.butterfly:
             _, ixs, _ = np.intersect1d(
-                DATA_CH_TYPES_ORDER, self.mne.ch_types, return_indices=True
+                DATA_CH_TYPES_ORDER,
+                self.mne.ch_types[self.mne.ch_order],
+                return_indices=True,
             )
             ixs.sort()
             tick_strings = np.array(DATA_CH_TYPES_ORDER)[ixs]

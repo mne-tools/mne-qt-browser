@@ -1240,6 +1240,7 @@ def test_butterfly_scalebars(raw_orig, pg_backend):
         )
         # Traces are faded, so their overlap reads as density and not a solid block
         assert _trace_alphas(fig) == {round(255 * _BUTTERFLY_ALPHA)}
+        assert {trace.opts["pen"].widthF() for trace in fig.mne.traces} == {0.5}
 
     assert _trace_alphas(fig) == {255}
     fig._fake_keypress("b")
@@ -1255,6 +1256,11 @@ def test_butterfly_scalebars(raw_orig, pg_backend):
     fig = raw_orig.plot(butterfly=True)
     fig.test_mode = True
     _check_butterfly()
+
+    # Only the picked channel types get a row
+    fig = raw_orig.plot(picks="eeg", butterfly=True)
+    assert fig.mne.butterfly_type_order == ["eeg"]
+    assert fig.mne.ymax == 1.5
 
 
 def test_sensitivity_matches_scalebar(raw_orig, pg_backend):
