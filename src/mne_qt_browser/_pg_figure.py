@@ -32,15 +32,7 @@ from mne.annotations import _sync_onset
 from mne.utils import _check_option, check_version, get_config, logger, sizeof_fmt, warn
 from mne.viz._figure import BrowserBase
 from mne.viz.backends._utils import _init_mne_qtapp, _qt_raise_window
-from mne.viz.ui_events import (
-    ChannelsSelect,
-    TimeBrowse,
-    TimeChange,
-    disable_ui_events,
-    publish,
-    subscribe,
-    unsubscribe,
-)
+from mne.viz.ui_events import TimeChange, disable_ui_events, publish, subscribe
 from mne.viz.utils import _merge_annotations, _simplify_float
 from packaging.version import parse
 from pyqtgraph import (
@@ -257,6 +249,8 @@ class LoadThread(QThread):
 # Flag a manually-set downsampling factor this many times (or more) larger than what
 # "auto" would pick for the current view is flagged as a warning
 _DS_WARN_RATIO = 3
+# TODO VERSION: linking browsers with mne.viz.ui_events needs MNE-Python >= 1.14
+_UI_EVENTS = hasattr(BrowserBase, "_ui_publish_view")
 
 
 class _PGMetaClass(type(QMainWindow), type(BrowserBase)):
@@ -958,30 +952,48 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
             # disable histogram of epoch PTP amplitude
             del self.mne.keyboard_shortcuts["h"]
 
-        # Subscribe to UI events for cross-figure syncing
-        subscribe(self, "time_change", self._on_time_change_event)
-        subscribe(self, "time_browse", self._on_time_browse_event)
-        subscribe(self, "channels_select", self._on_channels_select_event)
+        if _UI_EVENTS:
+            subscribe(self, "time_change", self._on_time_change)
+            subscribe(self, "time_browse", self._on_time_browse)
+            subscribe(self, "channels_select", self._on_channels_select)
 
-    def _on_time_change_event(self, event):
-        """Response to TimeChange event from the ui_events system."""
-        with disable_ui_events(self):
-            self._add_vline(event.time)
+    # Our x-axis is the BrowserBase "plot" time minus mne.first_time
+    def _on_time_change(self, event):
+        """Show the vline at the time of a TimeChange UI event."""
+        self._add_vline(self._ui_time_change_to_plot(event.time) - self.mne.first_time)
 
-    def _on_time_browse_event(self, event):
-        """Response to TimeBrowse event from the ui_events system."""
-        with disable_ui_events(self):
-            self.mne.plt.setXRange(event.time_start, event.time_end, padding=0)
-
-    def _on_channels_select_event(self, event):
-        """Response to ChannelsSelect event from the ui_events system."""
-        all_channels = self.mne.ch_names[self.mne.ch_order]
-        ch_indices = np.where(np.isin(all_channels, event.ch_names))[0]
-        if len(ch_indices) == 0:
+    def _on_time_browse(self, event):
+        """Scroll/zoom to the time range of a TimeBrowse UI event."""
+        t_start, t_end = self._ui_time_browse_to_plot(event.time_start, event.time_end)
+        xmin, xmax = t_start - self.mne.first_time, t_end - self.mne.first_time
+        if np.allclose((xmin, xmax), self.mne.viewbox.viewRange()[0]):
             return
         with disable_ui_events(self):
-            start_idx, end_idx = ch_indices.min(), ch_indices.max() + 2
-            self.mne.plt.setYRange(start_idx, end_idx, padding=0)
+            self.mne.duration = xmax - xmin
+            if self.mne.is_epochs:
+                self.mne.n_epochs = round(self.mne.duration / self.mne.epoch_dur)
+            self.mne.ax_hscroll.update_duration()
+            self.mne.plt.setXRange(xmin, xmax, padding=0)
+
+    def _on_channels_select(self, event):
+        """Scroll/zoom to the channels of a ChannelsSelect UI event."""
+        ch_range = self._ui_channels_select_to_range(event.ch_names)
+        if ch_range in (None, (self.mne.ch_start, self.mne.n_channels)):
+            return
+        with disable_ui_events(self):
+            self.mne.ch_start, self.mne.n_channels = ch_range
+            self.mne.ax_vscroll.update_nchan()
+            self.mne.plt.setYRange(
+                self.mne.ch_start,
+                self.mne.ch_start + self.mne.n_channels + 1,
+                padding=0,
+            )
+
+    def _publish_time_change(self, t):
+        """Publish a TimeChange UI event for a user-set vline at t."""
+        if _UI_EVENTS:
+            time = self._ui_time_change_from_plot(t + self.mne.first_time)
+            publish(self, TimeChange(time=time))
 
     def _save_setting(self, key, value):
         """Save a setting to QSettings."""
@@ -1233,10 +1245,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
                 if vl != orig_vline:
                     vl.setPos(xt)
         self.mne.overview_bar.update_vline()
-
-    def _vline_drag_slot(self, vline):
-        """Publish TimeChange on vline drag for cross-figure syncing."""
-        publish(self, TimeChange(time=vline.value()))
+        self._publish_time_change(orig_vline.value())
 
     def _add_vline(self, t):
         if self.mne.is_epochs:
@@ -1255,8 +1264,8 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
                     # Avoid off-by-one-error at bmax for VlineLabel
                     bmax -= 1 / self.mne.info["sfreq"]
                     vl = VLine(self.mne, xt, bounds=(bmin, bmax))
+                    # Should only be emitted when dragged
                     vl.sigPositionChangeFinished.connect(self._vline_slot)
-                    vl.sigDragged.connect(self._vline_drag_slot)
                     self.mne.vline.append(vl)
                     self.mne.plt.addItem(vl)
             else:
@@ -1266,14 +1275,12 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
             if self.mne.vline is None:
                 self.mne.vline = VLine(self.mne, t, bounds=(0, self.mne.xmax))
                 self.mne.vline.sigPositionChangeFinished.connect(self._vline_slot)
-                self.mne.vline.sigDragged.connect(self._vline_drag_slot)
                 self.mne.plt.addItem(self.mne.vline)
             else:
                 self.mne.vline.setPos(t)
 
         self.mne.vline_visible = True
         self.mne.overview_bar.update_vline()
-        publish(self, TimeChange(time=t))
 
     def _mouse_moved(self, pos):
         """Show crosshair if enabled at mouse move."""
@@ -1379,10 +1386,8 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         self._update_regions_visible()
 
         self._apply_view_transform()
-
-        # Publish event for cross-figure syncing (in zero-based plot coordinates, which
-        # unlike mne.t_start do not depend on show_first_samp)
-        publish(self, TimeBrowse(time_start=xrange[0], time_end=xrange[1]))
+        if _UI_EVENTS:
+            self._ui_publish_view()
 
     def _yrange_changed(self, _, yrange):
         if not self.mne.butterfly:
@@ -1408,9 +1413,8 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
             self._sync_traces(self.mne.overlay_traces, is_overlay=True)
 
         self._apply_view_transform()
-
-        # Publish event for cross-figure syncing
-        publish(self, ChannelsSelect(ch_names=self.mne.ch_names[self.mne.picks]))
+        if _UI_EVENTS:
+            self._ui_publish_view()
 
     def _sync_traces(self, traces, *, is_overlay=False):
         trace_idxs = {tr.ch_idx for tr in traces}
@@ -2528,7 +2532,6 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
     def closeEvent(self, event):
         """Customize close event."""
         event.accept()
-        unsubscribe(self, ["time_change", "time_browse", "channels_select"])
         # Stop the load thread before tearing down what it writes to
         if getattr(self, "load_thread", None) is not None:
             self.load_thread.clean()

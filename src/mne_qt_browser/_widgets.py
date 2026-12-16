@@ -654,7 +654,9 @@ class RawViewBox(ViewBox):
         # super().mouseClickEvent(event)
         if not self.mne.annotation_mode:
             if event.button() == Qt.LeftButton:
-                self.weakmain()._add_vline(self.mapSceneToView(event.scenePos()).x())
+                x = self.mapSceneToView(event.scenePos()).x()
+                self.weakmain()._add_vline(x)
+                self.weakmain()._publish_time_change(x)
             elif event.button() == Qt.RightButton:
                 self.weakmain()._remove_vline()
 
