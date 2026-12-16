@@ -24,9 +24,26 @@ from qtpy.QtGui import QTransform
 from qtpy.QtWidgets import QGraphicsLineItem
 
 from mne_qt_browser._colors import _get_color
-from mne_qt_browser._utils import _get_channel_scaling, _methpartial, _q_font
+from mne_qt_browser._utils import _butterfly_scale, _get_channel_scaling, _q_font
 
-_vline_color = (0, 191, 0)
+# Not run through _get_color: this doubles as the VLineLabel fill, whose text is black,
+# so it must stay light in both themes. Clears 3:1 on either background
+_vline_color = (0, 152, 0)
+
+# Z-values of the items in the trace plot (higher values are drawn on top). In butterfly
+# mode good traces get an additional offset (up to _Z_TRACE_MAX) so that the channel
+# types shown at the top of the plot are drawn over the ones below them.
+_Z_BAD_TRACE = 0
+_Z_TRACE = 1
+_Z_TRACE_MAX = 100
+_Z_SCALEBAR = 101
+_Z_SCALEBAR_TEXT = 102
+_Z_ANNOT_LABEL = 103
+
+# Butterfly mode overlays every channel of a type on one row; drawing the traces
+# thinner and slightly transparent lets the density of the overlap show through
+_BUTTERFLY_ALPHA = 0.75
+_BUTTERFLY_WIDTH = 0.5
 
 
 def propagate_to_children(method):  # noqa: D103
@@ -74,7 +91,9 @@ class AnnotRegion(LinearRegionItem):
 
         self.label_item = TextItem(text=description, anchor=(0.5, 0.5))
         self.label_item.setFont(_q_font(10, bold=True))
-        self.sigRegionChanged.connect(self.update_label_pos)
+        self.label_item.setZValue(_Z_ANNOT_LABEL)  # stacked labels can sit over traces
+        self.setToolTip(description)
+        self.sigRegionChanged.connect(self._update_label_positions)
 
         self.update_color(all_channels=(not ch_names))
 
@@ -131,7 +150,7 @@ class AnnotRegion(LinearRegionItem):
         with QSignalBlocker(self):
             self.setRegion((onset, offset))
 
-        self.update_label_pos()
+        self._update_label_positions()
 
     def _add_single_channel_annot(self, ch_name):
         self.single_channel_annots[ch_name] = SingleChannelAnnot(
@@ -194,7 +213,11 @@ class AnnotRegion(LinearRegionItem):
         self.hover_pen = self.mne.mkPen(color=self.text_color, width=2)
         self.setBrush(self.base_color)
         self.setHoverBrush(self.hover_color)
+        # labels can land on traces once stacked, so back them with the plot background
+        self.label_fill = _get_color(getattr(self.mne, "bgcolor", "w"), self.mne.dark)
         self.label_item.setColor(self.text_color)
+        if not self.selected:
+            self.label_item.fill = mkBrush(self.label_fill)
         for line in self.lines:
             line.setPen(self.line_pen)
             line.setHoverPen(self.hover_pen)
@@ -206,6 +229,8 @@ class AnnotRegion(LinearRegionItem):
         self.description = description
         self.label_item.setText(description)
         self.label_item.update()
+        self.setToolTip(description)
+        self._update_label_positions()
 
     def update_visible(self, visible):
         """Update if annotation region is visible."""
@@ -230,7 +255,7 @@ class AnnotRegion(LinearRegionItem):
             self.gotSelected.emit(self)
         else:
             self.label_item.setColor(self.text_color)
-            self.label_item.fill = mkBrush(None)
+            self.label_item.fill = mkBrush(self.label_fill)
         logger.debug(
             f"{'Selected' if self.selected else 'Deselected'} annotation: "
             f"{self.description}"
@@ -312,13 +337,36 @@ class AnnotRegion(LinearRegionItem):
         else:
             self.sigRegionChanged.emit(self)
 
-    def update_label_pos(self):
-        """Update position of description label from annotation region."""
+    def _update_label_positions(self):
+        """Update the positions of all labels (ours might have changed)."""
+        main = self.weakmain()
+        if main is not None:
+            main._update_label_positions()
+
+    def _label_size(self):
+        """Get the (width, height) of the painted label in pixels."""
+        # the inner QGraphicsTextItem (unlike TextItem.boundingRect(), which is stale
+        # until painted) lays out its document on demand, and includes the document
+        # margins that QFontMetrics would miss
+        rect = self.label_item.textItem.boundingRect()
+        return rect.width(), rect.height()
+
+    def _label_extent(self, xmin, xmax, px):
+        """Get the x position and half width (in data units) of the label.
+
+        The label is centered on the visible part of the region so that it stays
+        readable for regions longer than the shown time window (gh-210), and it is
+        kept on screen. The comparison is inclusive so that regions just touching the
+        view (and zero-duration ones) get clamped onto the screen, too.
+        """
         rgn = self.getRegion()
-        vb = self.mne.viewbox
-        if vb:
-            ymax = vb.viewRange()[1][1]
-            self.label_item.setPos(sum(rgn) / 2, ymax - 0.3)
+        half = self._label_size()[0] / 2 * px
+        left, right = max(rgn[0], xmin), min(rgn[1], xmax)
+        if left <= right:
+            x = min(max((left + right) / 2, xmin + half), xmax - half)
+        else:
+            x = sum(rgn) / 2
+        return x, half
 
 
 class BaseScaleBar:  # noqa: D101
@@ -358,14 +406,14 @@ class BaseScaleBar:  # noqa: D101
         if self._is_visible():
             if self.ypos is None:
                 self._get_ypos()
-            self._set_position(self.mne.t_start, self.ypos)
+            self._set_position(self.mne.t_start - self.mne.first_time, self.ypos)
 
     def update_y_position(self):
         """Update y-position of scalebar."""
         if self._is_visible():
             self.setVisible(True)
             self._get_ypos()
-            self._set_position(self.mne.t_start, self.ypos)
+            self._set_position(self.mne.t_start - self.mne.first_time, self.ypos)
         else:
             self.setVisible(False)
 
@@ -393,17 +441,20 @@ class Crosshair(InfiniteLine):
 class DataTrace(PlotCurveItem):
     """Graphics object for single data trace."""
 
-    def __init__(self, main, ch_idx, child_idx=None, parent_trace=None):
+    def __init__(
+        self, main, ch_idx, child_idx=None, parent_trace=None, *, is_overlay=False
+    ):
         super().__init__()
         self.weakmain = weakref.ref(main)
         self.mne = main.mne
         del main
+        self.is_overlay = is_overlay
 
         # Set clickable with small area around trace to make clicking easier
         self.setClickable(True, 12)
 
-        # Set default z-value to 1 to be before other items in scene
-        self.setZValue(1)
+        # Draw before annotations, events and zero lines (which sit at zero)
+        self.setZValue(_Z_TRACE)
 
         # General attributes
         # The ch_idx is the index of the channel represented by this trace in the
@@ -412,9 +463,6 @@ class DataTrace(PlotCurveItem):
         # The range_idx is the index of the channel represented by this trace in the
         # shown range
         self.range_idx = None
-        # The order_idx is the index of the channel represented by this trace in the
-        # channel-order (defined e.g. by group_by)
-        self.order_idx = None
         # Name of the channel the trace represents
         self.ch_name = None
         # Indicates if trace is bad
@@ -423,6 +471,8 @@ class DataTrace(PlotCurveItem):
         self.ch_type = None
         # Color specifier (all possible Matplotlib color formats)
         self.color = None
+        # Horizontal reference line at this trace's zero (parent traces only)
+        self.zero_line = None
 
         # Attributes for epochs mode
 
@@ -431,28 +481,45 @@ class DataTrace(PlotCurveItem):
 
         # Only for parent traces
         if self.parent_trace is None:
-            self.mne.traces.append(self)
+            traces = self.mne.overlay_traces if self.is_overlay else self.mne.traces
+            traces.append(self)
             self.child_traces = list()  # References to children
             self.trace_colors = None  # Colors of trace in viewrange
 
         # set attributes
         self.set_ch_idx(ch_idx)
         self.update_color()
-        self.update_scale()
-        # Avoid calling self.update_data() twice on initialization because of
-        # update_scale()
+
         if self.mne.clipping is None:
             self.update_data()
+        else:
+            self.update_scale()
 
         # Add to main plot
         self.mne.plt.addItem(self)
+
+        # Only for parent traces
+        if self.parent_trace is None and not self.is_overlay:
+            self.zero_line = InfiniteLine(
+                pos=self._true_zero_ypos(),
+                angle=0,
+                movable=False,
+                pen=self._zero_line_pen(),
+            )
+            self.zero_line.setZValue(0)
+            self.zero_line.setVisible(getattr(self.mne, "zero_line_visible", False))
+            self.mne.plt.addItem(self.zero_line)
 
     @propagate_to_children
     def remove(self):  # noqa: D102
         self.mne.plt.removeItem(self)
         # Only for parent trace
         if self.parent_trace is None:
-            self.mne.traces.remove(self)
+            traces = self.mne.overlay_traces if self.is_overlay else self.mne.traces
+            traces.remove(self)
+            if self.zero_line is not None:
+                self.mne.plt.removeItem(self.zero_line)
+                self.zero_line.deleteLater()
         self.deleteLater()
 
     @propagate_to_children
@@ -497,14 +564,48 @@ class DataTrace(PlotCurveItem):
 
         # Raw/ICA
         else:
-            if self.isbad:
-                self.setZValue(0)
+            primary_color = self.mne.ch_color_ref[self.ch_name]
+            if self.is_overlay:
+                zval = _Z_BAD_TRACE if self.isbad else self._get_zvalue()
+                self.setZValue(zval - 0.5)
+                if self.isbad:
+                    self.color = self.mne.ch_color_bad
+                else:
+                    # same rule as the matplotlib backend
+                    rgb = to_rgba_array(primary_color)[0, :3]
+                    is_red = np.allclose(rgb, (1.0, 0.0, 0.0), atol=0.4)
+                    self.color = "k" if is_red else "#d62728"
+            elif self.isbad:
+                self.setZValue(_Z_BAD_TRACE)
                 self.color = self.mne.ch_color_bad
             else:
-                self.setZValue(1)
-                self.color = self.mne.ch_color_ref[self.ch_name]
+                self.setZValue(self._get_zvalue())
+                self.color = primary_color
 
-        self.setPen(self.mne.mkPen(_get_color(self.color, self.mne.dark)))
+        self.setPen(self._trace_pen())
+
+    def _trace_pen(self):
+        """Get the pen this trace is drawn with.
+
+        Butterfly mode stacks every channel of a type onto one row, where fully
+        opaque traces render the overlap as a solid block; drawing them slightly
+        transparent and thinner lets the denser regions read as darker instead.
+        """
+        color = _get_color(self.color, self.mne.dark)
+        if not self.mne.butterfly:
+            return self.mne.mkPen(color)
+        color.setAlphaF(_BUTTERFLY_ALPHA)
+        return self.mne.mkPen(color, width=_BUTTERFLY_WIDTH)
+
+    def _get_zvalue(self):
+        """Get the z-value of a good trace."""
+        if not self.mne.butterfly or self.mne.fig_selection is not None:
+            return _Z_TRACE
+        # Channel types plotted higher up come first in the data order, so they should
+        # be drawn over the ones below them
+        order = self.mne.butterfly_type_order
+        zvalue = _Z_TRACE + len(order) - order.index(self.ch_type)
+        return min(zvalue, _Z_TRACE_MAX)
 
     @propagate_to_children
     def update_range_idx(self):  # noqa: D401
@@ -522,12 +623,39 @@ class DataTrace(PlotCurveItem):
             self.ypos = self.mne.butterfly_type_order.index(self.ch_type) + 1
         else:
             self.ypos = self.range_idx + self.mne.ch_start + 1
+        self.update_zero_line_pos()
 
-    @propagate_to_children
-    def update_scale(self):  # noqa: D102
+    def _true_zero_ypos(self):
+        """Compute the y-position of this trace's true (DC-included) zero.
+
+        Even with DC removal enabled, the zero line should always mark where the
+        unmodified (non-mean-subtracted) signal would be zero, not the mean of the
+        currently visible window.
+        """
+        offset = getattr(self.mne, "zero_line_offset", None)
+        if offset is None:
+            return self.ypos
+        return self.ypos + offset[self.range_idx] * self.transform().m22()
+
+    def update_zero_line_pos(self):
+        """Update the zero line's position, e.g. after data, scale or ypos changes."""
+        if self.zero_line is not None:
+            self.zero_line.setPos(self._true_zero_ypos())
+
+    def _zero_line_pen(self):
+        color = _get_color("k", self.mne.dark)
+        color.setAlpha(76)
+        return self.mne.mkPen(color, width=1, style=Qt.SolidLine)
+
+    def _apply_transform(self):
         transform = QTransform()
         transform.scale(1.0, self.mne.scale_factor)
         self.setTransform(transform)
+
+    @propagate_to_children
+    def update_scale(self):  # noqa: D102
+        self._apply_transform()
+        self.update_zero_line_pos()
 
         if self.mne.clipping is not None:
             self.update_data(propagate=False)
@@ -541,9 +669,6 @@ class DataTrace(PlotCurveItem):
         # The range_idx is the index of the channel represented by this trace in the
         # shown range
         self.update_range_idx(propagate=False)
-        # The order_idx is the index of the channel represented by this trace in the
-        # channel order (defined e.g. by group_by).
-        self.order_idx = np.argwhere(self.mne.ch_order == self.ch_idx)[0][0]
         self.ch_name = self.mne.inst.ch_names[ch_idx]
         self.isbad = self.ch_name in self.mne.info["bads"]
         self.ch_type = self.mne.ch_types[ch_idx]
@@ -561,11 +686,9 @@ class DataTrace(PlotCurveItem):
             connect = "all"
             skip = True
 
-        if self.mne.data_precomputed:
-            data = self.mne.data[self.order_idx]
-            data /= self.mne.scalings[self.ch_type]
-        else:
-            data = self.mne.data[self.range_idx]
+        self._apply_transform()
+        src_data = self.mne.overlay_data if self.is_overlay else self.mne.data
+        data = src_data[self.range_idx]
         times = self.mne.times
 
         # Get decim-specific time if enabled
@@ -584,6 +707,15 @@ class DataTrace(PlotCurveItem):
             for start, stop in zip(starts, stops):
                 data[np.logical_and(start <= times, times <= stop)] = np.nan
 
+        if connect == "finite":
+            # A leading non-finite sample makes pyqtgraph start the path with a lone
+            # MoveTo, which Qt's cosmetic stroker treats as a closed subpath and reads
+            # the two points *before* it: an out-of-bounds read that sporadically
+            # SIGBUSes on macOS (see test_no_lone_leading_moveto)
+            finite = np.flatnonzero(np.isfinite(data))
+            start = finite[0] if len(finite) else len(data)
+            times, data = times[start:], data[start:]
+
         assert times.shape[-1] == data.shape[-1]
 
         self.setData(
@@ -595,6 +727,7 @@ class DataTrace(PlotCurveItem):
         )
 
         self.setPos(0, self.ypos)
+        self.update_zero_line_pos()
 
     def toggle_bad(self, x=None):
         """Toggle bad status."""
@@ -625,7 +758,7 @@ class DataTrace(PlotCurveItem):
             # Update overview bar
             self.mne.overview_bar.update_bad_epochs()
 
-            # Update other traces inlcuding self
+            # Update other traces including self
             for trace in self.mne.traces:
                 trace.update_color()
                 # Update data is necessary because colored segments will vary
@@ -659,8 +792,11 @@ class DataTrace(PlotCurveItem):
 
                 self.mne.epoch_color_ref[pick, :] = new_ch_color
 
-            # Update trace color
-            self.update_color()
+            # Update trace color (including any paired overlay trace)
+            for tr in self.mne.traces + self.mne.overlay_traces:
+                if tr.ch_idx == self.ch_idx:
+                    tr.isbad = marked_bad
+                    tr.update_color()
             if self.mne.is_epochs:
                 self.update_data()
 
@@ -694,7 +830,10 @@ class DataTrace(PlotCurveItem):
 
     def get_ydata(self):
         """Get ydata for testing."""
-        return self.yData + self.ypos
+        # self.yData is drawn through the item transform (which applies scale_factor,
+        # halved in butterfly mode), then offset by ypos -- mirror that here so the
+        # returned values match what is shown on screen
+        return self.transform().m22() * self.yData + self.ypos
 
 
 class EventLine(InfiniteLine):
@@ -724,14 +863,15 @@ class ScaleBar(BaseScaleBar, QGraphicsLineItem):  # noqa: D101
         BaseScaleBar.__init__(self, mne, ch_type)
         QGraphicsLineItem.__init__(self)
 
-        self.setZValue(1)
-        pen = self.mne.mkPen(color="#AA3377", width=5)
+        self.setZValue(_Z_SCALEBAR)
+        pen = self.mne.mkPen(color=_get_color("#AA3377", self.mne.dark), width=5)
         pen.setCapStyle(Qt.FlatCap)
         self.setPen(pen)
         self.update_y_position()
 
     def _set_position(self, x, y):
-        self.setLine(QLineF(x, y - 0.5, x, y + 0.5))
+        half = _butterfly_scale(self.mne) / 2
+        self.setLine(QLineF(x, y - half, x, y + half))
 
     def get_ydata(self):
         """Get y-data for tests."""
@@ -742,10 +882,10 @@ class ScaleBar(BaseScaleBar, QGraphicsLineItem):  # noqa: D101
 class ScaleBarText(BaseScaleBar, TextItem):  # noqa: D101
     def __init__(self, mne, ch_type):
         BaseScaleBar.__init__(self, mne, ch_type)
-        TextItem.__init__(self, color="#AA3377")
+        TextItem.__init__(self, color=_get_color("#AA3377", self.mne.dark))
 
         self.setFont(_q_font(10))
-        self.setZValue(2)  # To draw over RawTraceItems
+        self.setZValue(_Z_SCALEBAR_TEXT)  # To draw over RawTraceItems
 
         self.update_value()
         self.update_y_position()
@@ -896,8 +1036,10 @@ class VLineLabel(InfLineLabel):
             search_val = value % self.line.mne.epoch_dur
             t_idx = np.searchsorted(t_vals_abs, search_val)
             value = self.line.mne.inst.times[t_idx]
+        else:
+            value += self.line.mne.first_time
         self.setText(self.format.format(value=value))
         self.updatePosition()
 
     def hoverEvent(self, ev):
-        _methpartial(self.line.hoverEvent)(ev)
+        self.line.hoverEvent(ev)

@@ -3,11 +3,11 @@
 
 """Base classes and functions for 2D browser backends."""
 
-import gc
+import asyncio
 import inspect
-import math
 import platform
 import sys
+import warnings
 import weakref
 from ast import literal_eval
 from os.path import getsize
@@ -53,12 +53,13 @@ from pyqtgraph import (
 from qtpy import API_NAME, QT_VERSION
 from qtpy.QtCore import (
     QEvent,
+    QPointF,
     QSettings,
     QSignalBlocker,
     QThread,
     Signal,
 )
-from qtpy.QtGui import QIcon, QMouseEvent
+from qtpy.QtGui import QCursor, QIcon, QMouseEvent
 from qtpy.QtTest import QTest
 from qtpy.QtWidgets import (
     QAction,
@@ -79,7 +80,7 @@ from qtpy.QtWidgets import (
 from scipy.stats import zscore
 
 from mne_qt_browser import _browser_instances
-from mne_qt_browser._colors import _get_color, _rgb_to_lab
+from mne_qt_browser._colors import _get_color, _rgb_to_oklab
 from mne_qt_browser._dialogs import (
     HelpDialog,
     ProjDialog,
@@ -99,12 +100,13 @@ from mne_qt_browser._graphic_items import (
 )
 from mne_qt_browser._utils import (
     DATA_CH_TYPES_ORDER,
+    _butterfly_scale,
     _disconnect,
     _get_channel_scaling,
     _methpartial,
     _safe_splash,
     _screen_geometry,
-    _set_window_flags,
+    _unique_ordered_ch_types,
     qsettings_params,
 )
 from mne_qt_browser._widgets import (
@@ -121,6 +123,12 @@ from mne_qt_browser._widgets import (
 name = "pyqtgraph"  # Backend name, used by MNE-Python
 
 
+def _qsettings():
+    """Get the persistent settings for this application."""
+    # The tests monkeypatch the module-level QSettings name, so keep using it
+    return QSettings("mne-tools", "mne-qt-browser")
+
+
 class LoadThread(QThread):
     """A worker object for precomputing in a separate QThread."""
 
@@ -132,18 +140,17 @@ class LoadThread(QThread):
         super().__init__()
         self.weakbrowser = weakref.ref(browser)
         self.mne = browser.mne
+        # Correct number of chunks
+        self.n_chunks = min(10, len(self.mne.inst))
+        # Set on the GUI thread before start() (screen access is not
+        # thread-safe, so run() must not query it itself)
+        self.max_pixel_width = None
         self.loadProgress.connect(self.mne.load_progressbar.setValue)
         self.processText.connect(_methpartial(browser._show_process))
         self.loadingFinished.connect(_methpartial(browser._precompute_finished))
 
     def run(self):
         """Load and process data in a separate QThread."""
-        # Split data loading into 10 chunks to show user progress.
-        # Testing showed that e.g. n_chunks=100 extends loading time
-        # (at least for the sample dataset)
-        # because of the frequent gui-update-calls.
-        # Thus n_chunks = 10 should suffice.
-        data = None
         if self.mne.is_epochs:
             times = (
                 np.arange(len(self.mne.inst) * len(self.mne.inst.times))
@@ -151,10 +158,17 @@ class LoadThread(QThread):
             )
         else:
             times = None
-        n_chunks = min(10, len(self.mne.inst))
+        n_chunks = self.n_chunks
         chunk_size = len(self.mne.inst) // n_chunks
         browser = self.weakbrowser()
+        if browser is None:
+            return
+        data_chunks = list()
+        times_chunks = list()
         for n in range(n_chunks):
+            # The browser requests interruption when it closes mid-load
+            if self.isInterruptionRequested():
+                return
             start = n * chunk_size
             if n == n_chunks - 1:
                 # Get last chunk which may be larger due to rounding above
@@ -168,48 +182,66 @@ class LoadThread(QThread):
                     kwargs["copy"] = False
                 item = slice(start, stop)
                 with self.mne.inst.info._unlock():
-                    data_chunk = np.concatenate(
-                        self.mne.inst.get_data(item=item, **kwargs), axis=-1
+                    data_chunks.append(
+                        np.concatenate(
+                            self.mne.inst.get_data(item=item, **kwargs), axis=-1
+                        )
                     )
             # Load raw
             else:
                 data_chunk, times_chunk = browser._load_data(start, stop)
-                if times is None:
-                    times = times_chunk
-                else:
-                    times = np.concatenate((times, times_chunk), axis=0)
-
-            if data is None:
-                data = data_chunk
-            else:
-                data = np.concatenate((data, data_chunk), axis=1)
+                if stop is not None:
+                    # mne < 1.10 pads with two extra samples, which would be
+                    # duplicated into global_data at every chunk boundary
+                    data_chunk = data_chunk[:, : stop - start]
+                    times_chunk = times_chunk[: stop - start]
+                data_chunks.append(data_chunk)
+                times_chunks.append(times_chunk)
 
             self.loadProgress.emit(n + 1)
 
+        # Concatenate once at the end: concatenating every chunk onto a growing
+        # array instead would re-copy all previously loaded data on each chunk
+        if len(data_chunks) == 1:
+            data = data_chunks[0]
+        else:
+            data = np.concatenate(data_chunks, axis=1)
+        if times is None:
+            times = np.concatenate(times_chunks, axis=0)
+        del data_chunks, times_chunks
+
+        if self.isInterruptionRequested():
+            return
         picks = self.mne.ch_order
-        # Deactive remove dc because it will be removed for visible range
-        stashed_remove_dc = self.mne.remove_dc
-        self.mne.remove_dc = False
-        data = browser._process_data(data, 0, data.shape[-1], picks, self)
-        self.mne.remove_dc = stashed_remove_dc
+        # This is _process_data (plus the sign inversion of our override of it)
+        # minus the two steps that depend on the shown range, which _update_data
+        # does per view instead: DC removal, and scaling each channel into its
+        # 1-vertical-unit slot (stim channels are divided by their maximum over
+        # the shown range, and self.mne.scalings can change after precomputing)
+        if self.mne.projector is not None:
+            self.processText.emit("Applying Projectors...")
+            data = self.mne.projector @ data
+        data = data[picks]
+        if self.mne.filter_coefs is not None:
+            self.processText.emit("Apply Filter...")
+            browser._apply_filter(data, 0, data.shape[-1], picks)
+        data *= -1  # displayed from the top on an inverted y-axis
 
-        ch_type_ordered = self.mne.ch_types[self.mne.ch_order]
-        for chii in range(data.shape[0]):
-            ch_type = ch_type_ordered[chii]
-            data[chii, :] *= self.mne.scalings[ch_type]
-
+        if self.isInterruptionRequested():
+            return
         self.mne.global_data = data
         self.mne.global_times = times
 
         # Calculate Z-Scores
         self.processText.emit("Calculating Z-Scores...")
-        browser._get_zscore(data)
+        browser._get_zscore(data, max_pixel_width=self.max_pixel_width)
         del browser
 
         self.loadingFinished.emit()
 
     def clean(self):  # noqa: D102
         if self.isRunning():
+            self.requestInterruption()  # run() checks this between chunks
             wait_time = 10  # max. waiting time in seconds
             logger.info(
                 f"Waiting for Loading-Thread to finish... (max. {wait_time} sec)"
@@ -222,6 +254,11 @@ class LoadThread(QThread):
         del self.weakbrowser
 
 
+# Flag a manually-set downsampling factor this many times (or more) larger than what
+# "auto" would pick for the current view is flagged as a warning
+_DS_WARN_RATIO = 3
+
+
 class _PGMetaClass(type(QMainWindow), type(BrowserBase)):
     """Class is necessary to prevent a metaclass conflict.
 
@@ -231,7 +268,7 @@ class _PGMetaClass(type(QMainWindow), type(BrowserBase)):
     pass
 
 
-class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
+class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: ignore
     """A PyQtGraph-backend for 2D data browsing."""
 
     gotClosed = Signal()
@@ -264,10 +301,13 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         # HiDPI stuff
         self._pixel_ratio = self.devicePixelRatio()
         logger.debug(f"Desktop pixel ratio: {self._pixel_ratio:0.3f}")
-        self.mne.mkPen = _methpartial(self._hidpi_mkPen)
+        # Widths are deliberately *not* scaled by the pixel ratio: Qt only has a fast
+        # rasterizing path for cosmetic pens up to width 1, and going above it cost
+        # ~6x in redraw time for traces that were, if anything, harder to read
+        self.mne.mkPen = mkPen
 
         bgcolor = self.palette().color(self.backgroundRole()).getRgbF()[:3]
-        self.mne.dark = _rgb_to_lab(bgcolor)[0] < 50
+        self.mne.dark = _rgb_to_oklab(bgcolor)[0] < 0.5
 
         # Prepend our icon search path and set fallback name
         icons_path = f"{Path(__file__).parent}/icons"
@@ -298,17 +338,19 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         self.mne.zscore_rgba = None
         # Container for traces
         self.mne.traces = list()
+        self.mne.overlay_traces = list()
         # Scale factor
         self.mne.scale_factor = 1
-        # DPI
+        # Factor of the scale factor that is due to butterfly mode
+        self.mne.butterfly_scale = 1.0
+        # DPI (the X/Y average, see SettingsDialog._reset_monitor_spinboxes)
         screen = QApplication.primaryScreen()
         self.mne.dpi = screen.physicalDotsPerInch()
-
-        # Aspect ratio
-        self.mne.aspect_ratio = screen.geometry().width() / screen.geometry().height()
         # Stores channel types for butterfly mode
         self.mne.butterfly_type_order = [
-            tp for tp in DATA_CH_TYPES_ORDER if tp in self.mne.ch_types
+            tp
+            for tp in DATA_CH_TYPES_ORDER
+            if tp in self.mne.ch_types[self.mne.ch_order]  # only picked types
         ]
         if self.mne.is_epochs:
             # Stores parameters for epochs
@@ -322,16 +364,14 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         # Load from QSettings if available
         for qparam in qsettings_params:
             default = qsettings_params[qparam]
-            qvalue = QSettings("mne-tools", "mne-qt-browser").value(
-                qparam, defaultValue=default
-            )
+            qvalue = _qsettings().value(qparam, defaultValue=default)
             # QSettings may alter types depending on OS
             if not isinstance(qvalue, type(default)):
                 try:
                     qvalue = literal_eval(qvalue)
                 except (SyntaxError, ValueError):
                     if qvalue in ["true", "false"]:
-                        qvalue = bool(qvalue)
+                        qvalue = qvalue == "true"
                     else:
                         qvalue = default
             setattr(self.mne, qparam, qvalue)
@@ -372,10 +412,14 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         self.statusBar().addWidget(self.mne.load_prog_label)
         self.mne.load_prog_label.hide()
         self.mne.load_progressbar = QProgressBar()
-        # Set to n_chunks of LoadRunner
-        self.mne.load_progressbar.setMaximum(10)
+        # Maximum is set to LoadThread.n_chunks in _init_precompute
         self.statusBar().addWidget(self.mne.load_progressbar, stretch=1)
         self.mne.load_progressbar.hide()
+
+        # Indicator shown whenever downsampling is actively reducing the displayed data
+        self.mne.ds_status_label = QLabel()
+        self.statusBar().addPermanentWidget(self.mne.ds_status_label)
+        self.mne.ds_status_label.hide()
 
         # A QThread for preloading
         self.load_thread = LoadThread(self)
@@ -442,14 +486,24 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         # Connect signals from PlotItem
         self.mne.plt.sigXRangeChanged.connect(self._xrange_changed)
         self.mne.plt.sigYRangeChanged.connect(self._yrange_changed)
+        # annotation labels sit at the bottom of the view and their rows are spaced
+        # in pixels, so they need an update on vertical scroll and resize (horizontal
+        # scroll is handled by _update_regions_visible)
+        self.mne.viewbox.sigYRangeChanged.connect(self._update_label_positions)
+        self.mne.viewbox.sigResized.connect(self._update_label_positions)
 
         # Add traces
+        has_overlay = getattr(self.mne, "overlay", None) is not None
         for ch_idx in self.mne.picks:
             DataTrace(self, ch_idx)
+            if has_overlay:
+                DataTrace(self, ch_idx, is_overlay=True)
 
         # Initialize epochs grid
         if self.mne.is_epochs:
-            grid_pen = self.mne.mkPen(color="k", width=2, style=Qt.DashLine)
+            grid_pen = self.mne.mkPen(
+                color=_get_color("k", self.mne.dark), width=2, style=Qt.DashLine
+            )
             for x_grid in self.mne.boundary_times[1:-1]:
                 grid_line = InfiniteLine(pos=x_grid, pen=grid_pen, movable=False)
                 self.mne.plt.addItem(grid_line)
@@ -469,21 +523,20 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         self._add_scalebars()
 
         # Check for OpenGL
-        # If a user doesn't specify whether or not to use it, disable it (performance
-        # differences seem minimal, and PyOpenGL is an optional requirement)
+        # If a user doesn't specify whether or not to use it, disable it
         opengl_key = "MNE_BROWSER_USE_OPENGL"
         if self.mne.use_opengl is None:  # default: opt-in
             config_val = get_config(opengl_key, "").lower()
             self.mne.use_opengl = config_val == "true"
 
-        if self.mne.use_opengl:
+        if self.mne.use_opengl and not check_version("pyqtgraph", "0.14"):
             try:
                 import OpenGL
             except (ModuleNotFoundError, ImportError):
                 warn(
-                    "PyOpenGL was not found and OpenGL cannot be used. "
-                    "Consider installing pyopengl with pip or conda or set "
-                    '"use_opengl=False" to avoid this warning.'
+                    "PyOpenGL was not found so OpenGL cannot be used. Consider "
+                    "installing PyOpenGL or setting 'use_opengl=False' to avoid this "
+                    "warning."
                 )
                 self.mne.use_opengl = False
             else:
@@ -496,10 +549,24 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
             and not check_version("pyqtgraph", "0.13.8")
         ):  # pragma: no cover
             warn(
-                "On macOS, Qt 6.10.0, pyqtgraph < 0.13.8, with use_opengl=True results "
-                f"in very slow performance. Consider downgrading {API_NAME}, "
-                "setting use_opengl=False (which can hurt performance), or "
-                "upgrading pyqtgraph once 0.13.8 is released"
+                "On macOS, the combination of Qt 6.10.0 and pyqtgraph < 0.13.8 with "
+                "'use_opengl=True' results in poor performance. Consider downgrading "
+                f"{API_NAME}, setting 'use_opengl=False' (which can hurt performance), "
+                "or upgrading pyqtgraph."
+            )
+        if (
+            platform.system() == "Linux"
+            and self.mne.antialiasing
+            and not self.mne.use_opengl
+            and not check_version("pyqtgraph", "0.14")
+        ):  # pragma: no cover
+            warn(
+                "On Linux, antialiasing without OpenGL can result in poor performance. "
+                "Consider installing PyOpenGL and setting 'use_opengl=True' or "
+                "disabling antialiasing in the browser settings (or by pressing 'l'). "
+                "Note that on Wayland, even with OpenGL enabled, performance may still "
+                "be significantly lower than on X11. As a workaround, set "
+                "'QT_QPA_PLATFORM=xcb' to use XWayland (X11 compatibility layer)."
             )
         # Initialize BrowserView (inherits QGraphicsView)
         self.mne.view = BrowserView(
@@ -652,7 +719,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
                 _methpartial(self._overview_radio_clicked, menu=menu, new_mode=key)
             )
         menu.addSeparator()
-        visible = QAction("Visible", parent=menu)
+        visible = self.mne.overview_visible_action = QAction("Visible", parent=menu)
         menu.addAction(visible)
         visible.setCheckable(True)
         visible.setChecked(self.mne.overview_visible)
@@ -674,9 +741,9 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         self.mne.toolbar.addAction(ahelp)
 
         # Set start range (after all necessary elements are initialized)
-        self.mne.plt.setXRange(
-            self.mne.t_start, self.mne.t_start + self.mne.duration, padding=0
-        )
+        # Plot coordinates are zero-based, mne.t_start is a displayed time
+        t_start = self.mne.t_start - self.mne.first_time
+        self.mne.plt.setXRange(t_start, t_start + self.mne.duration, padding=0)
         if self.mne.butterfly:
             self._set_butterfly(True)
         else:
@@ -843,6 +910,11 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
                 "slot": [self._toggle_scalebars],
                 "description": ["Toggle Scalebars"],
             },
+            "0": {
+                "qt_key": Qt.Key_0,
+                "slot": [self._toggle_zero_line],
+                "description": ["Toggle Zero Line"],
+            },
             "w": {
                 "qt_key": Qt.Key_W,
                 "slot": [self._toggle_whitening],
@@ -913,11 +985,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
 
     def _save_setting(self, key, value):
         """Save a setting to QSettings."""
-        QSettings("mne-tools", "mne-qt-browser").setValue(key, value)
-
-    def _hidpi_mkPen(self, *args, **kwargs):
-        kwargs["width"] = self._pixel_ratio * kwargs.get("width", 1.0)
-        return mkPen(*args, **kwargs)
+        _qsettings().setValue(key, value)
 
     def _update_yaxis_labels(self):
         self.mne.channel_axis.repaint()
@@ -928,13 +996,9 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         The scene handles showing them in when in view range.
         """
         self.mne.scalebars.clear()
-        # To keep order (np.unique sorts)
-        ordered_types = self.mne.ch_types[self.mne.ch_order]
-        unique_type_idxs = np.unique(ordered_types, return_index=True)[1]
-        ch_types_ordered = [ordered_types[idx] for idx in sorted(unique_type_idxs)]
         for ch_type in [
             ct
-            for ct in ch_types_ordered
+            for ct in _unique_ordered_ch_types(self.mne)
             if ct != "stim"
             and ct in self.mne.scalings
             and ct in getattr(self.mne, "units", {})
@@ -987,6 +1051,11 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         self.mne.scalebars_visible = not self.mne.scalebars_visible
         self._set_scalebars_visible(self.mne.scalebars_visible)
 
+    def _toggle_zero_line(self):
+        self.mne.zero_line_visible = not getattr(self.mne, "zero_line_visible", False)
+        for trace in self.mne.traces:
+            trace.zero_line.setVisible(self.mne.zero_line_visible)
+
     def _overview_mode_changed(self, new_mode):
         self.mne.overview_mode = new_mode
         self._save_setting("overview_mode", new_mode)
@@ -1007,7 +1076,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
             self._update_data()
 
         # Scale traces (by scaling the item, not the data)
-        for line in self.mne.traces:
+        for line in self.mne.traces + self.mne.overlay_traces:
             line.update_scale()
 
         # Update scalebars
@@ -1180,7 +1249,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
                     epo_idx = np.clip(
                         np.searchsorted(self.mne.boundary_times, xt) - 1,
                         0,
-                        len(self.mne.inst),
+                        len(self.mne.inst) - 1,
                     )
                     bmin, bmax = self.mne.boundary_times[epo_idx : epo_idx + 2]
                     # Avoid off-by-one-error at bmax for VlineLabel
@@ -1225,11 +1294,14 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
                     ]
                     if len(trace) == 1:
                         trace = trace[0]
-                        idx = np.searchsorted(self.mne.times, x)
-                        if self.mne.data_precomputed:
-                            data = self.mne.data[trace.order_idx]
-                        else:
-                            data = self.mne.data[trace.range_idx]
+                        # The cursor can sit between the last sample and the
+                        # right edge of the view, where searchsorted returns
+                        # len(times)
+                        idx = min(
+                            np.searchsorted(self.mne.times, x),
+                            len(self.mne.times) - 1,
+                        )
+                        data = self.mne.data[trace.range_idx]
                         yvalue = data[idx]
                         yshown = yvalue + trace.ypos
                         self.mne.crosshair.set_data(x, yshown)
@@ -1238,6 +1310,8 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
                         if self.mne.is_epochs:
                             rel_idx = idx % len(self.mne.inst.times)
                             x = self.mne.inst.times[rel_idx]
+                        else:
+                            x += self.mne.first_time
 
                         # negative because plot is inverted for Y
                         inv_norm = _get_channel_scaling(self, trace.ch_type) * -1
@@ -1272,7 +1346,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
             self.mne.epoch_idx = np.arange(*boundary_idxs)
 
             # Update colors
-            for trace in self.mne.traces:
+            for trace in self.mne.traces + self.mne.overlay_traces:
                 trace.update_color()
 
             # Update vlines
@@ -1287,7 +1361,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
                     vl.setBounds((bmin, bmax))
                     vl.setValue(bmin + rel_vl_t)
 
-        self.mne.t_start = xrange[0]
+        self.mne.t_start = xrange[0] + self.mne.first_time
         self.mne.duration = xrange[1] - xrange[0]
 
         self._redraw(update_data=True)
@@ -1304,14 +1378,11 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         # Update annotations
         self._update_regions_visible()
 
-        # Publish event for cross-figure syncing
-        publish(
-            self,
-            TimeBrowse(
-                time_start=self.mne.t_start,
-                time_end=self.mne.t_start + self.mne.duration,
-            ),
-        )
+        self._apply_view_transform()
+
+        # Publish event for cross-figure syncing (in zero-based plot coordinates, which
+        # unlike mne.t_start do not depend on show_first_samp)
+        publish(self, TimeBrowse(time_start=xrange[0], time_end=xrange[1]))
 
     def _yrange_changed(self, _, yrange):
         if not self.mne.butterfly:
@@ -1332,17 +1403,27 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         # Update scalebars
         self._update_scalebar_y_positions()
 
-        off_traces = [tr for tr in self.mne.traces if tr.ch_idx not in self.mne.picks]
-        add_idxs = [
-            p for p in self.mne.picks if p not in [tr.ch_idx for tr in self.mne.traces]
-        ]
+        self._sync_traces(self.mne.traces)
+        if getattr(self.mne, "overlay", None) is not None:
+            self._sync_traces(self.mne.overlay_traces, is_overlay=True)
+
+        self._apply_view_transform()
+
+        # Publish event for cross-figure syncing
+        publish(self, ChannelsSelect(ch_names=self.mne.ch_names[self.mne.picks]))
+
+    def _sync_traces(self, traces, *, is_overlay=False):
+        trace_idxs = {tr.ch_idx for tr in traces}
+        off_traces = [tr for tr in traces if tr.ch_idx not in self.mne.picks]
+        add_idxs = [p for p in self.mne.picks if p not in trace_idxs]
 
         # Update range_idx for traces which just shifted in y-position
-        for trace in [tr for tr in self.mne.traces if tr not in off_traces]:
+        off_set = set(off_traces)
+        for trace in [tr for tr in traces if tr not in off_set]:
             trace.update_range_idx()
 
         # Update number of traces
-        trace_diff = len(self.mne.picks) - len(self.mne.traces)
+        trace_diff = len(self.mne.picks) - len(traces)
 
         # Remove unnecessary traces
         if trace_diff < 0:
@@ -1357,7 +1438,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
             # Make copy to avoid skipping iteration
             idxs_copy = add_idxs.copy()
             for aidx in idxs_copy[:trace_diff]:
-                DataTrace(self, aidx)
+                DataTrace(self, aidx, is_overlay=is_overlay)
                 add_idxs.remove(aidx)
 
         # Update data of traces outside of yrange (reuse remaining trace items)
@@ -1366,79 +1447,110 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
             trace.update_color()
             trace.update_data()
 
-        # Publish event for cross-figure syncing
-        publish(self, ChannelsSelect(ch_names=self.mne.ch_names[self.mne.picks]))
+    def _apply_view_transform(self):
+        """Apply the ViewBox's pending transform before returning to the event loop.
+
+        PyQtGraph defers ``ViewBox.updateMatrix()`` to the scene's
+        ``prepareForPaint``, which runs *inside* ``paintEvent``. Re-applying the
+        child-group transform there dirties the scene again, so every range change
+        costs two full repaints instead of one. Doing it eagerly (while the scene is
+        already dirty) keeps it to one.
+        """
+        self.mne.viewbox.updateMatrix()
 
     # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
     # DATA HANDLING
     # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
+    def _auto_downsampling_factor(self):
+        """Compute the downsampling factor PyQtGraph's "auto" mode would use."""
+        ds = 1
+        if all([hasattr(self.mne, a) for a in ["viewbox", "times"]]):
+            vb = self.mne.viewbox
+            if vb is not None:
+                view_range = vb.viewRect()
+            else:
+                view_range = None
+            if view_range is not None and len(self.mne.times) > 1:
+                dx = float(self.mne.times[-1] - self.mne.times[0]) / (
+                    len(self.mne.times) - 1
+                )
+                if dx != 0.0:
+                    x0 = view_range.left() / dx
+                    x1 = view_range.right() / dx
+                    width = vb.width()
+                    if width != 0.0:
+                        # Auto-downsampling with 5 samples per pixel
+                        ds = int(max(1, (x1 - x0) / (width * 5)))
+        return ds
+
     def _apply_downsampling(self):
-        """
-        Get downsampling factor and apply with one of multiple methods.
+        """Get downsampling factor and apply with one of multiple methods.
 
         The methods are taken from PlotDataItem in PyQtGraph and adjusted to
         multi-channel data.
         """
         # Get downsampling factor
         # Auto-Downsampling from PyQtGraph
+        auto_ds = self._auto_downsampling_factor()
         if self.mne.downsampling == "auto":
-            ds = 1
-            if all([hasattr(self.mne, a) for a in ["viewbox", "times"]]):
-                vb = self.mne.viewbox
-                if vb is not None:
-                    view_range = vb.viewRect()
-                else:
-                    view_range = None
-                if view_range is not None and len(self.mne.times) > 1:
-                    dx = float(self.mne.times[-1] - self.mne.times[0]) / (
-                        len(self.mne.times) - 1
-                    )
-                    if dx != 0.0:
-                        x0 = view_range.left() / dx
-                        x1 = view_range.right() / dx
-                        width = vb.width()
-                        if width != 0.0:
-                            # Auto-downsampling with 5 samples per pixel
-                            ds = int(max(1, (x1 - x0) / (width * 5)))
+            ds = auto_ds
         else:
             ds = self.mne.downsampling
 
+        self._update_ds_status_label(ds, auto_ds)
+
         # Apply downsampling
         if ds not in [None, 1]:
-            times = self.mne.times
-            data = self.mne.data
-            n_ch = data.shape[0]
+            times, self.mne.data = self._downsample_array(
+                self.mne.times, self.mne.data, ds
+            )
+            if getattr(self.mne, "overlay_data", None) is not None:
+                _, self.mne.overlay_data = self._downsample_array(
+                    self.mne.times, self.mne.overlay_data, ds
+                )
+            self.mne.times = times
 
-            if self.mne.ds_method == "subsample":
-                times = times[::ds]
-                data = data[:, ::ds]
+    def _downsample_array(self, times, data, ds):
+        n_ch = data.shape[0]
+        if self.mne.ds_method == "subsample":
+            return times[::ds], data[:, ::ds]
+        if self.mne.ds_method == "mean":
+            n = len(times) // ds
+            stx = ds // 2
+            return (
+                times[stx : stx + n * ds : ds],
+                data[:, : n * ds].reshape(n_ch, n, ds).mean(axis=2),
+            )
+        if self.mne.ds_method == "peak":
+            n = len(times) // ds
+            stx = ds // 2
+            x1 = np.empty((n, 2))
+            x1[:] = times[stx : stx + n * ds : ds, np.newaxis]
+            y1 = np.empty((n_ch, n, 2))
+            y2 = data[:, : n * ds].reshape((n_ch, n, ds))
+            y1[:, :, 0] = y2.max(axis=2)
+            y1[:, :, 1] = y2.min(axis=2)
+            # Alternate (max, min) / (min, max) per bin: triangle, not sawtooth
+            y1[:, 1::2] = y1[:, 1::2, ::-1]
+            return x1.reshape(n * 2), y1.reshape((n_ch, n * 2))
+        return times, data
 
-            elif self.mne.ds_method == "mean":
-                n = len(times) // ds
-                # start of x-values
-                # try to select a somewhat centered point
-                stx = ds // 2
-                times = times[stx : stx + n * ds : ds]
-                rs_data = data[:, : n * ds].reshape(n_ch, n, ds)
-                data = rs_data.mean(axis=2)
+    def _update_ds_status_label(self, ds, auto_ds):
+        """Show/hide the status bar indicator for active downsampling."""
+        label = self.mne.ds_status_label
+        if ds in (None, 1):
+            label.hide()
+            return
 
-            elif self.mne.ds_method == "peak":
-                n = len(times) // ds
-                # start of x-values
-                # try to select a somewhat centered point
-                stx = ds // 2
-
-                x1 = np.empty((n, 2))
-                x1[:] = times[stx : stx + n * ds : ds, np.newaxis]
-                times = x1.reshape(n * 2)
-
-                y1 = np.empty((n_ch, n, 2))
-                y2 = data[:, : n * ds].reshape((n_ch, n, ds))
-                y1[:, :, 0] = y2.max(axis=2)
-                y1[:, :, 1] = y2.min(axis=2)
-                data = y1.reshape((n_ch, n * 2))
-
-            self.mne.times, self.mne.data = times, data
+        text = f"Downsampling: {ds}x ({self.mne.ds_method})"
+        is_manual = self.mne.downsampling != "auto"
+        if is_manual and ds >= auto_ds * _DS_WARN_RATIO:
+            label.setStyleSheet("color: red; font-weight: bold;")
+            label.setText(f"{text} — unusually high")
+        else:
+            label.setStyleSheet("")
+            label.setText(text)
+        label.show()
 
     def _show_process(self, message):
         if self.mne.load_progressbar.isVisible():
@@ -1448,6 +1560,14 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
 
     def _precompute_finished(self):
         self.statusBar().showMessage("Loading Finished", 5)
+        if not all(hasattr(self.mne, st) for st in ("global_data", "global_times")):
+            # Stale signal: QThread.isRunning() goes False as soon as run()
+            # returns, i.e. before its queued loadingFinished is delivered, so
+            # _rerun_precompute() can see an idle thread and let
+            # _init_precompute() drop the data before we get here. The restarted
+            # load thread will emit loadingFinished again, so just ignore this
+            # one (and leave _rerun_load_thread for that later emission).
+            return
         self.mne.data_precomputed = True
 
         if self.mne.overview_mode == "zscore":
@@ -1457,13 +1577,22 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         if self._rerun_load_thread:
             self._rerun_load_thread = False
             self._init_precompute()
+        else:
+            self._redraw()
 
     def _init_precompute(self):
-        # Remove previously loaded data
+        # Remove previously loaded data. No gc.collect() is needed to release it
+        # before _check_space_for_precompute() reads the free RAM below:
+        # global_data is in no reference cycle, so refcounting frees it right
+        # here, and anything still referenced (self.mne.times is a view onto
+        # global_times) is live rather than garbage, so collecting would not
+        # free it either. gc.collect() walks the entire heap, which is costly
+        # wherever many browsers get built.
         self.mne.data_precomputed = False
+        if getattr(self.mne, "overlay", None) is not None:
+            return  # precompute is not supported with an overlay
         if all([hasattr(self.mne, st) for st in ["global_data", "global_times"]]):
             del self.mne.global_data, self.mne.global_times
-        gc.collect()
 
         if self.mne.precompute == "auto":
             self.mne.enable_precompute = self._check_space_for_precompute()
@@ -1472,8 +1601,13 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
 
         if self.mne.enable_precompute:
             # Start precompute thread
+            self.mne.load_progressbar.setMaximum(self.load_thread.n_chunks)
             self.mne.load_progressbar.show()
             self.mne.load_prog_label.show()
+            screen_geometry = _screen_geometry(self)
+            self.load_thread.max_pixel_width = (
+                3840 if screen_geometry is None else screen_geometry.width()
+            )
             self.load_thread.start()
 
     def _rerun_precompute(self):
@@ -1511,8 +1645,15 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
                 # data will be loaded into a copy of self.mne.inst._data to apply
                 # processing.
                 expected_ram = disk_space * fmt_multipliers[fmt] * 2
+            elif self.mne.inst.preload:
+                expected_ram = self.mne.inst._data.nbytes
             else:
-                expected_ram = sys.getsizeof(self.mne.inst._data)
+                # No file and not preloaded (e.g., epochs constructed from a
+                # non-preloaded raw): estimate the float64 size once loaded
+                n_samples = len(self.mne.inst)
+                if self.mne.is_epochs:
+                    n_samples *= len(self.mne.inst.times)
+                expected_ram = 8 * n_samples * len(self.mne.inst.ch_names)
 
             # Get available RAM
             free_ram = psutil.virtual_memory().free
@@ -1547,18 +1688,66 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
 
         return data
 
+    def _get_display_norms(self, picks, data):
+        """Get the divisors that scale each channel into its 1-unit slot.
+
+        This mirrors the scaling step of ``BrowserBase._process_data``, which the
+        precompute path has to do itself for the shown range (see ``_update_data``).
+        ``data`` is that range, sign-inverted and unscaled.
+        """
+        this_names = self.mne.ch_names[picks]
+        this_types = self.mne.ch_types[picks]
+        norms = np.array([self.mne.scalings[t] for t in this_types], float)
+        stims = this_types == "stim"
+        norms[stims] = -data[stims].min(axis=-1)  # data is inverted
+        # Whitened channels are already in units of standard deviation, unless
+        # they are bad (those are not whitened)
+        norms[
+            np.isin(this_names, self.mne.whitened_ch_names)
+            & np.isin(this_names, self.mne.info["bads"], invert=True)
+        ] = self.mne.scalings["whitened"]
+        norms[norms == 0] = 1
+        return 2 * norms
+
     def _update_data(self):
         if self.mne.data_precomputed:
             # get start/stop samples
             start, stop = self._get_start_stop()
             self.mne.times = self.mne.global_times[start:stop]
-            self.mne.data = self.mne.global_data[:, start:stop]
+            # Only the shown channels are processed (as without precomputation),
+            # everything below is per-view work that runs on every scroll.
+            # global_data is in ch_order, so map the picks to its rows
+            lookup = np.zeros(len(self.mne.ch_names), int)
+            lookup[self.mne.ch_order] = np.arange(len(self.mne.ch_order))
+            rows = lookup[self.mne.picks]
+            if len(rows) and np.array_equal(rows, np.arange(rows[0], rows[-1] + 1)):
+                rows = slice(rows[0], rows[-1] + 1)  # the usual case: cheaper copy
+            # always a copy, so that it can be modified in place
+            data = np.array(self.mne.global_data[rows, start:stop])
 
-            # remove DC locally
+            # remove DC locally but keep track of the offset
             if self.mne.remove_dc:
-                self.mne.data = self.mne.data - np.nanmean(
-                    self.mne.data, axis=1, keepdims=True
-                )
+                with warnings.catch_warnings():
+                    # All-NaN channels are supported (they are drawn blank), and
+                    # nanmean warns "Mean of empty slice" for them, which is
+                    # expected here. This runs in a queued slot, so callers have
+                    # no way to filter it themselves.
+                    warnings.filterwarnings(
+                        "ignore", "Mean of empty slice", RuntimeWarning
+                    )
+                    dc_offset = np.nanmean(data, axis=1, keepdims=True)
+                data -= dc_offset
+            else:
+                dc_offset = None
+
+            # Scale here rather than in LoadThread so that stim channels and
+            # self.mne.scalings changes behave as they do without precomputation
+            norms = self._get_display_norms(self.mne.picks, data)[:, np.newaxis]
+            data /= norms
+            self.mne.data = data
+            self.mne.zero_line_offset = (
+                None if dc_offset is None else -(dc_offset / norms)[:, 0]
+            )
         else:
             # While data is not precomputed get data only from shown range and process
             # only those
@@ -1570,52 +1759,61 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         self.mne.decim_data[data_picks_mask] = self.mne.decim
 
         # Apply clipping
-        if self.mne.clipping == "clamp":
-            self.mne.data = np.clip(self.mne.data, -0.5, 0.5)
-        elif self.mne.clipping is not None:
-            self.mne.data = self.mne.data.copy()
-            self.mne.data[
-                abs(self.mne.data * self.mne.scale_factor) > self.mne.clipping
-            ] = np.nan
+        for attr in ("data", "overlay_data"):
+            arr = getattr(self.mne, attr, None)
+            if arr is None:
+                continue
+            if self.mne.clipping == "clamp":
+                setattr(self.mne, attr, np.clip(arr, -0.5, 0.5))
+            elif self.mne.clipping is not None:
+                # Written in place: whichever branch above ran hands us an array that
+                # is private to this call (the precompute branch allocates in ``data /
+                # norms``, and ``BrowserBase._process_data`` returns a picked, rescaled
+                # copy), so these NaNs cannot reach the instance's data or the
+                # precomputed buffer -- see ``test_clipping_leaves_source_data_intact``.
+                arr[abs(arr * self.mne.scale_factor) > self.mne.clipping] = np.nan
 
         # Apply downsampling (if enabled)
         self._apply_downsampling()
 
-    def _get_zscore(self, data):
+    def _get_zscore(self, data, max_pixel_width=None):
         # Reshape data to reasonable size for display
-        screen_geometry = _screen_geometry(self)
-        if screen_geometry is None:
-            max_pixel_width = 3840  # default=UHD
-        else:
-            max_pixel_width = screen_geometry.width()
+        if max_pixel_width is None:
+            screen_geometry = _screen_geometry(self)
+            if screen_geometry is None:
+                max_pixel_width = 3840  # default=UHD
+            else:
+                max_pixel_width = screen_geometry.width()
         collapse_by = data.shape[1] // max_pixel_width
         data = data[:, : max_pixel_width * collapse_by]
         if collapse_by > 0:
             data = data.reshape(data.shape[0], max_pixel_width, collapse_by)
             data = data.mean(axis=2)
-        z = zscore(data, axis=1)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                ".*Precision loss occurred in moment calculation.*",
+                RuntimeWarning,
+            )
+            z = zscore(data, axis=1)
         if z.size > 0:
-            zmin = np.min(z, axis=1)
-            zmax = np.max(z, axis=1)
+            zmin = np.min(z, axis=1, keepdims=True)
+            zmax = np.max(z, axis=1, keepdims=True)
 
-            # Convert into RGBA
-            zrgba = np.empty((*z.shape, 4))
-            for row_idx, row in enumerate(z):
-                for col_idx, value in enumerate(row):
-                    if math.isnan(value):
-                        value = 0
-                    if value == 0:
-                        rgba = [0, 0, 0, 0]
-                    elif value < 0:
-                        alpha = int(255 * value / abs(zmin[row_idx]))
-                        rgba = [0, 0, 255, alpha]
-                    else:
-                        alpha = int(255 * value / zmax[row_idx])
-                        rgba = [255, 0, 0, alpha]
-
-                    zrgba[row_idx, col_idx] = rgba
-
-            zrgba = np.require(zrgba, np.uint8, "C")
+            # Convert into RGBA: positive z-scores fade in red and negative
+            # ones in blue, both scaled to each channel's extremum; NaNs
+            # (e.g., all-NaN channels) and zeros are transparent
+            z = np.nan_to_num(z)
+            pos = z > 0
+            neg = z < 0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                alpha_pos = 255 * z / zmax
+                alpha_neg = 255 * z / zmin
+            zrgba = np.zeros((*z.shape, 4), np.uint8)
+            zrgba[pos, 0] = 255
+            zrgba[pos, 3] = alpha_pos[pos]
+            zrgba[neg, 2] = 255
+            zrgba[neg, 3] = alpha_neg[neg]
 
             self.mne.zscore_rgba = zrgba
 
@@ -1640,8 +1838,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         region.regionChangeFinished.connect(self._region_changed)
         region.gotSelected.connect(self._region_selected)
         region.removeRequested.connect(self._remove_region)
-        self.mne.viewbox.sigYRangeChanged.connect(region.update_label_pos)
-        region.update_label_pos()
+        self._update_label_positions()
         return region
 
     def _remove_region(self, region, from_annot=True):
@@ -1654,6 +1851,8 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         # Remove from all regions
         if region in self.mne.regions:
             self.mne.regions.remove(region)
+            # this can free up a label row
+            self._update_label_positions()
 
         # Reset selected region
         if region == self.mne.selected_region:
@@ -1684,7 +1883,9 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
 
     def _get_onset_idx(self, plot_onset):
         onset = _sync_onset(self.mne.inst, plot_onset, inverse=True)
-        idx = np.where(self.mne.inst.annotations.onset == onset)[0][0]
+        # Exact float equality could fail after round-trips through _sync_onset
+        dist = np.abs(self.mne.inst.annotations.onset - onset)
+        idx = int(np.argmin(dist))
         return idx
 
     def _region_changed(self, region):
@@ -1775,7 +1976,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
     def _update_regions_visible(self):
         if self.mne.is_epochs:
             return
-        start = self.mne.t_start
+        start = self.mne.t_start - self.mne.first_time
         stop = start + self.mne.duration
         for region in self.mne.regions:
             if self.mne.visible_annotations[region.description]:
@@ -1785,7 +1986,62 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
             else:
                 visible = False
             region.update_visible(visible)
+        self._update_label_positions()
         self.mne.overview_bar.update_annotations()
+
+    def _update_label_positions(self, *args):
+        """Place the labels of the visible annotation regions.
+
+        Each label is centered on the visible part of its region (gh-210). Labels that
+        would overlap are stacked upward from the bottom of the plot: rows are assigned
+        first-fit in sorted-description order, which needs the minimum number of rows
+        and keeps a given description in the same row as long as only descriptions
+        sorting after it collide with it. Row heights are in pixels, so this needs to
+        run on resize and vertical scroll, not just on horizontal scroll.
+        """
+        # regions only exist once annotation mode has been initialized (never for
+        # epochs)
+        regions = [
+            region
+            for region in getattr(self.mne, "regions", [])
+            if region.label_item.isVisible()
+        ]
+        if not regions:
+            return
+        vb = self.mne.viewbox
+        (xmin, xmax), (ymin, ymax) = vb.viewRange()
+        px, py = vb.viewPixelSize()
+        priority = {
+            description: idx
+            for idx, description in enumerate(
+                sorted(self.mne.annotation_segment_colors)
+            )
+        }
+        # descriptions not (yet) in the color mapping are transient while renaming
+        regions.sort(
+            key=lambda region: (
+                priority.get(region.description, len(priority)),
+                region.getRegion()[0],
+            )
+        )
+        rows = list()  # the (left, right) extents of the labels placed in each row
+        gap = 2 * px  # minimum horizontal gap between labels
+        for region in regions:
+            x, half = region._label_extent(xmin, xmax, px)
+            left, right = x - half - gap, x + half + gap
+            for row, extents in enumerate(rows):
+                if all(right <= ext[0] or left >= ext[1] for ext in extents):
+                    break
+            else:
+                row = len(rows)
+                rows.append(list())
+            rows[row].append((left, right))
+            # the y axis is inverted, so the bottom is ymax; keep the rows on screen for
+            # small windows
+            height = region._label_size()[1] * py
+            y = ymax - height / 2 - row * height
+            y = max(y, ymin + height / 2)
+            region.label_item.setPos(x, y)
 
     def _set_annotations_visible(self, visible):
         for descr in self.mne.visible_annotations:
@@ -1800,14 +2056,17 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         if toggle_all:
             on = self.mne.projs_on
             applied = self.mne.projs_active
-            value = False if all(on) else True
-            new_state = np.full_like(on, value)
+            new_state = np.full_like(on, not all(on))
             # Always activate applied projections
             new_state[applied] = True
             self.mne.projs_on = new_state
+        projector_before = self.mne.projector
         self._update_projector()
-        # If data was precomputed it needs to be precomputed again
-        self._rerun_precompute()
+        # If the projector changed, precomputed data needs to be precomputed
+        # again (this is also called on every bad-channel toggle, which only
+        # affects the projector when e.g. an average reference is present)
+        if not np.array_equal(projector_before, self.mne.projector):
+            self._rerun_precompute()
         self._redraw()
 
     def _toggle_proj_fig(self):
@@ -1846,27 +2105,37 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
 
     def _set_butterfly(self, butterfly):
         self.mne.butterfly = butterfly
+        # Track what we applied so that repeated calls don't compound
+        butterfly_scale = _butterfly_scale(self.mne)
+        if butterfly_scale != self.mne.butterfly_scale:
+            self.mne.scale_factor *= butterfly_scale / self.mne.butterfly_scale
+            self.mne.butterfly_scale = butterfly_scale
+            for line in self.mne.traces + self.mne.overlay_traces:
+                line.update_scale()
         self._update_picks()
         self._update_data()
 
+        # Each row (channel type or selection) gets exactly one y-unit, so that
+        # the first and last rows are half a unit away from the edges.
         if butterfly and self.mne.fig_selection is not None:
             self.mne.selection_ypos_dict.clear()
             selections_dict = self._make_butterfly_selections_dict()
             for idx, picks in enumerate(selections_dict.values()):
                 for pick in picks:
                     self.mne.selection_ypos_dict[pick] = idx + 1
-            ymax = len(selections_dict) + 1
-            self.mne.ymax = ymax
-            self.mne.plt.setLimits(yMax=ymax)
-            self.mne.plt.setYRange(0, ymax, padding=0)
+            n_rows = len(selections_dict)
         elif butterfly:
-            ymax = len(self.mne.butterfly_type_order) + 1
-            self.mne.ymax = ymax
-            self.mne.plt.setLimits(yMax=ymax)
-            self.mne.plt.setYRange(0, ymax, padding=0)
+            n_rows = len(self.mne.butterfly_type_order)
+        else:
+            n_rows = None
+
+        if butterfly:
+            self.mne.ymax = n_rows + 0.5
+            self.mne.plt.setLimits(yMin=0.5, yMax=self.mne.ymax)
+            self.mne.plt.setYRange(0.5, self.mne.ymax, padding=0)
         else:
             self.mne.ymax = len(self.mne.ch_order) + 1
-            self.mne.plt.setLimits(yMax=self.mne.ymax)
+            self.mne.plt.setLimits(yMin=0, yMax=self.mne.ymax)
             self.mne.plt.setYRange(
                 self.mne.ch_start,
                 self.mne.ch_start + self.mne.n_channels + 1,
@@ -1886,11 +2155,15 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         self.mne.overview_bar.update_viewrange()
 
         # update ypos and color for butterfly mode
-        for trace in self.mne.traces:
+        for trace in self.mne.traces + self.mne.overlay_traces:
             trace.update_color()
             trace.update_ypos()
 
         self._draw_traces()
+
+        # Scalebar height and value both depend on butterfly mode
+        self._update_scalebar_values()
+        self._update_scalebar_y_positions()
 
         self._update_ch_spinbox_values()
 
@@ -1935,10 +2208,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
 
     def _toggle_overview_bar(self):
         visible = not self.mne.overview_bar.isVisible()
-        for item in self.mne.overview_menu.actions():
-            if item.text() == "Visible":
-                item.setChecked(visible)
-                break
+        self.mne.overview_visible_action.setChecked(visible)
         self.mne.overview_bar.setVisible(visible)
         self.mne.overview_visible = visible
         self._save_setting("overview_visible", visible)
@@ -1965,7 +2235,6 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         canvas = FigureCanvasQTAgg(fig)
         canvas.setFocusPolicy(Qt.FocusPolicy(Qt.StrongFocus | Qt.WheelFocus))
         canvas.setFocus()
-        _set_window_flags(canvas)
         # Pass window title and fig_name on
         if hasattr(fig, "fig_name"):
             canvas.fig_name = fig.fig_name
@@ -2013,14 +2282,13 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         modal=True,
     ):  # noqa: D102
         self.msg_box.setText(f'<font size="+2"><b>{text}</b></font>')
-        if info_text is not None:
-            self.msg_box.setInformativeText(info_text)
-        if buttons is not None:
-            self.msg_box.setStandardButtons(buttons)
+        # The single msg_box instance is reused for all messages, so reset
+        # everything a previous call may have set
+        self.msg_box.setInformativeText("" if info_text is None else info_text)
+        self.msg_box.setStandardButtons(QMessageBox.Ok if buttons is None else buttons)
         if default_button is not None:
             self.msg_box.setDefaultButton(default_button)
-        if icon is not None:
-            self.msg_box.setIcon(icon)
+        self.msg_box.setIcon(QMessageBox.NoIcon if icon is None else icon)
 
         # Allow interacting with message_box in test mode.
         # Set modal=False only if no return value is expected.
@@ -2033,14 +2301,14 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
     def keyPressEvent(self, event):
         """Customize key press events."""
         # On macOS additionally KeypadModifier is set when arrow keys are pressed
-        mods = event.modifiers()
+        event_mods = event.modifiers()
         try:
-            mods = int(mods)  # PyQt < 5.13
+            event_mods = int(event_mods)  # PyQt < 5.13
         except Exception:
             pass
         modifiers = {
-            "Shift": bool(Qt.ShiftModifier & mods),
-            "Ctrl": bool(Qt.ControlModifier & mods),
+            "Shift": bool(Qt.ShiftModifier & event_mods),
+            "Ctrl": bool(Qt.ControlModifier & event_mods),
         }
         for key_name in self.mne.keyboard_shortcuts:
             key_dict = self.mne.keyboard_shortcuts[key_name]
@@ -2048,12 +2316,11 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
                 mod_idx = 0
                 # Get modifier
                 if "modifier" in key_dict:
-                    mods = [modifiers[mod] for mod in modifiers]
-                    if any(mods):
+                    pressed = [mod for mod in modifiers if modifiers[mod]]
+                    if pressed:
                         # No multiple modifiers supported yet
-                        mod = [mod for mod in modifiers if modifiers[mod]][0]
-                        if mod in key_dict["modifier"]:
-                            mod_idx = key_dict["modifier"].index(mod)
+                        if pressed[0] in key_dict["modifier"]:
+                            mod_idx = key_dict["modifier"].index(pressed[0])
 
                 slot_idx = mod_idx if mod_idx < len(key_dict["slot"]) else 0
                 slot = key_dict["slot"][slot_idx]
@@ -2069,10 +2336,13 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
                     slot()
 
                 break
+        else:
+            # Let Qt handle keys we don't (e.g., for ambient shortcuts)
+            super().keyPressEvent(event)
 
     def _draw_traces(self):
         # Update data in traces (=drawing traces)
-        for trace in self.mne.traces:
+        for trace in self.mne.traces + self.mne.overlay_traces:
             # Update data
             trace.update_data()
 
@@ -2100,7 +2370,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
 
         for exc in exceptions:
             raise RuntimeError(
-                f"There as been an {exc[0]} inside the Qt "
+                f"There has been an {exc[0]} inside the Qt "
                 f"event loop (look above for traceback)."
             )
 
@@ -2115,7 +2385,8 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         kind="press",
         modifier=None,
     ):
-        add_points = add_points or list()
+        # Copy so the transformations below don't mutate the caller's list
+        add_points = list(add_points) if add_points is not None else list()
         # Wait until window is fully shown
         QTest.qWaitForWindowExposed(self)
         # Scene dimensions still seem to change to final state when waiting for a short
@@ -2188,7 +2459,7 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
 
         for exc in exceptions:
             raise RuntimeError(
-                f"There as been an {exc[0]} inside the Qt "
+                f"There has been an {exc[0]} inside the Qt "
                 f"event loop (look above for traceback)."
             )
 
@@ -2200,17 +2471,22 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         self.vscroll(step)
 
     def _click_ch_name(self, ch_index, button):
-        self.mne.channel_axis.repaint()
-        # Wait because channel axis may need time
-        # (came up with test_epochs::test_plot_epochs_clicks)
-        QTest.qWait(100)
-        if not self.mne.butterfly:
-            ch_name = str(self.mne.ch_names[self.mne.picks[ch_index]])
-            xrange, yrange = self.mne.channel_axis.ch_texts[ch_name]
-            x = np.mean(xrange)
-            y = np.mean(yrange)
-
-            self._fake_click((x, y), fig=self.mne.view, button=button, xform="none")
+        if self.mne.butterfly:
+            return
+        ch_name = str(self.mne.ch_names[self.mne.picks[ch_index]])
+        # channel_axis.ch_texts is populated lazily when the axis repaints, which the
+        # event loop only does once its queued layout/view-range updates and the
+        # deferred paint have been delivered. A single fixed wait flaked on macOS CI
+        # (gh-276, test_epochs::test_plot_epochs_clicks), so poll until it appears.
+        for _ in range(100):
+            self.mne.channel_axis.repaint()
+            QTest.qWait(10)
+            if ch_name in self.mne.channel_axis.ch_texts:
+                break
+        xrange, yrange = self.mne.channel_axis.ch_texts[ch_name]
+        x = np.mean(xrange)
+        y = np.mean(yrange)
+        self._fake_click((x, y), fig=self.mne.view, button=button, xform="none")
 
     def _resize_by_factor(self, factor):
         pass
@@ -2253,35 +2529,37 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
         """Customize close event."""
         event.accept()
         unsubscribe(self, ["time_change", "time_browse", "channels_select"])
+        # Stop the load thread before tearing down what it writes to
+        if getattr(self, "load_thread", None) is not None:
+            self.load_thread.clean()
+            self.load_thread = None
         if hasattr(self, "mne"):
             # Explicit disconnects to avoid reference cycles that GC can't properly
             # resolve
             if hasattr(self.mne, "plt"):
                 _disconnect(self.mne.plt.sigXRangeChanged)
                 _disconnect(self.mne.plt.sigYRangeChanged)
+                # pyqtgraph itself listens to these viewbox signals (e.g. the axis
+                # items), so only disconnect our slot
+                for sig in (
+                    self.mne.viewbox.sigYRangeChanged,
+                    self.mne.viewbox.sigResized,
+                ):
+                    sig.disconnect(self._update_label_positions)
             if hasattr(self.mne, "toolbar"):
                 for action in self.mne.toolbar.actions():
                     allow_error = action.text() == ""
                     _disconnect(action.triggered, allow_error=allow_error)
+            if hasattr(self.mne, "view"):
+                _disconnect(self.mne.view.sigSceneMouseMoved, allow_error=True)
             # Save settings going into QSettings
             for qsetting in qsettings_params:
                 value = getattr(self.mne, qsetting)
                 self._save_setting(qsetting, value)
-            for attr in (
-                "keyboard_shortcuts",
-                "traces",
-                "plt",
-                "toolbar",
-                "fig_annotation",
-            ):
-                if hasattr(self.mne, attr):
-                    delattr(self.mne, attr)
             if hasattr(self.mne, "child_figs"):
                 for fig in self.mne.child_figs:
                     fig.close()
                 self.mne.child_figs.clear()
-            for attr in ("traces", "event_lines", "regions"):
-                getattr(self.mne, attr, []).clear()
             if getattr(self.mne, "vline", None) is not None:
                 if self.mne.is_epochs:
                     for vl in self.mne.vline:
@@ -2291,9 +2569,46 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):
                     _disconnect(
                         self.mne.vline.sigPositionChangeFinished, allow_error=True
                     )
-        if getattr(self, "load_thread", None) is not None:
-            self.load_thread.clean()
-            self.load_thread = None
+            # Drop every Qt object referenced from self.mne so that the whole
+            # Python-side scene graph is freed by refcounting right here, while
+            # the C++ side is still fully alive. Anything we leave in the
+            # mne <-> widget reference cycles instead becomes garbage that some
+            # later gc pass tears down in arbitrary order, which can segfault
+            # in the Qt bindings (gh-427).
+            for trace in getattr(self.mne, "traces", []):
+                # Break the epochs parent <-> child trace cycles
+                if getattr(trace, "child_traces", None):
+                    trace.child_traces.clear()
+            for attr in ("traces", "event_lines", "regions"):
+                getattr(self.mne, attr, []).clear()
+            for attr in (
+                "keyboard_shortcuts",
+                "traces",
+                "plt",
+                "toolbar",
+                "fig_annotation",
+                "time_axis",
+                "channel_axis",
+                "viewbox",
+                "view",
+                "ax_hscroll",
+                "ax_vscroll",
+                "overview_bar",
+                "overview_menu",
+                "overview_visible_action",
+                "crosshair_action",
+                "load_progressbar",
+                "load_prog_label",
+                "ds_status_label",
+                "vline",
+                "crosshair",
+                "scalebars",
+                "scalebar_texts",
+                "global_data",
+                "global_times",
+            ):
+                if hasattr(self.mne, attr):
+                    delattr(self.mne, attr)
 
         # Remove self from browser_instances in globals
         if self in _browser_instances:
@@ -2341,14 +2656,24 @@ def _get_n_figs():
 def _close_all():
     if len(QApplication.topLevelWindows()) > 0:
         QApplication.closeAllWindows()
+        QApplication.processEvents()
 
 
 # mouse testing functions adapted from pyqtgraph (pyqtgraph.tests.ui_testing.py)
+# The QMouseEvent overloads that omit the global position are deprecated, so pass one
+# explicitly. Use exactly what those overloads used, QCursor.pos(): deriving it from
+# ``pos`` (or using a fixed origin) instead reliably segfaults macOS CI in pyqtgraph's
+# curve painting.
 def _mousePress(widget, pos, button, modifier=None):
     if modifier is None:
         modifier = Qt.KeyboardModifier.NoModifier
     event = QMouseEvent(
-        QEvent.Type.MouseButtonPress, pos, button, Qt.MouseButton.NoButton, modifier
+        QEvent.Type.MouseButtonPress,
+        QPointF(pos),
+        QPointF(QCursor.pos()),
+        button,
+        Qt.MouseButton.NoButton,
+        modifier,
     )
     QApplication.sendEvent(widget, event)
 
@@ -2357,7 +2682,12 @@ def _mouseRelease(widget, pos, button, modifier=None):
     if modifier is None:
         modifier = Qt.KeyboardModifier.NoModifier
     event = QMouseEvent(
-        QEvent.Type.MouseButtonRelease, pos, button, Qt.MouseButton.NoButton, modifier
+        QEvent.Type.MouseButtonRelease,
+        QPointF(pos),
+        QPointF(QCursor.pos()),
+        button,
+        Qt.MouseButton.NoButton,
+        modifier,
     )
     QApplication.sendEvent(widget, event)
 
@@ -2368,7 +2698,12 @@ def _mouseMove(widget, pos, buttons=None, modifier=None):
     if modifier is None:
         modifier = Qt.KeyboardModifier.NoModifier
     event = QMouseEvent(
-        QEvent.Type.MouseMove, pos, Qt.MouseButton.NoButton, buttons, modifier
+        QEvent.Type.MouseMove,
+        QPointF(pos),
+        QPointF(QCursor.pos()),
+        Qt.MouseButton.NoButton,
+        buttons,
+        modifier,
     )
     QApplication.sendEvent(widget, event)
 
@@ -2389,6 +2724,11 @@ def _mouseDrag(widget, positions, button, modifier=None):
     _mouseRelease(widget, positions[-1], button, modifier)
 
 
+_MARIMO_PUMP = None  # asyncio task that pumps Qt events under marimo
+_MARIMO_PUMP_GRACE = 10.0  # idle seconds to wait for a window before giving up
+_MARIMO_PUMP_DRAIN = 2.0  # idle seconds to keep pumping after the last one closes
+
+
 # modified from: https://github.com/pyvista/pyvistaqt
 def _setup_ipython(ipython=None):
     # IPython magic
@@ -2403,15 +2743,70 @@ def _setup_ipython(ipython=None):
     return ipython
 
 
+def _setup_marimo(interval=0.02):
+    """Keep Qt windows responsive in marimo, which runs asyncio instead of a Qt loop."""
+    if "marimo" not in sys.modules:
+        return None
+    import marimo
+
+    if not getattr(marimo, "running_in_notebook", lambda: False)():
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # notebook executed as a plain script
+        return None
+    # A qasync loop (marimo's proposed runtime.gui_event_loop = "qt") already drives
+    # Qt itself; a pump task would only cause re-entrant task-step errors
+    if type(loop).__module__.partition(".")[0] == "qasync":
+        return None
+    global _MARIMO_PUMP
+    if (
+        _MARIMO_PUMP is not None
+        and not _MARIMO_PUMP.done()
+        and _MARIMO_PUMP.get_loop() is loop  # a restarted kernel gets a new loop
+    ):
+        return _MARIMO_PUMP
+
+    async def _pump():
+        # marimo only gets to run this between cells, which is exactly when a Qt loop
+        # would otherwise be idle; give Qt a slice of time to drain its event queue.
+        give_up_at = loop.time() + _MARIMO_PUMP_GRACE  # a window never showed up
+        stop_at = None
+        while True:
+            await asyncio.sleep(interval)
+            app = QApplication.instance()
+            if app is None:
+                break
+            app.processEvents()
+            if any(w.isVisible() for w in app.topLevelWidgets()):
+                give_up_at = stop_at = None
+                continue
+            # Closing a window takes more turns of the loop than it takes to become
+            # invisible: deferred deletes, then platform teardown. Stopping at the
+            # first invisible poll strands a half-closed window, which macOS shows as
+            # a beachball (gh-449), so keep pumping for a bit after the last one goes.
+            app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            now = loop.time()
+            if give_up_at is not None:
+                if now > give_up_at:
+                    break
+            elif stop_at is None:
+                stop_at = now + _MARIMO_PUMP_DRAIN
+            elif now > stop_at:
+                break  # the next plot starts a new task
+
+    _MARIMO_PUMP = loop.create_task(_pump())
+    return _MARIMO_PUMP
+
+
 def _init_browser(**kwargs):
     _setup_ipython()
-    # Don't enable experimental on PySide6 6.10+ and pyqtgraph<0.13.7 as it segfaults
-    if check_version("pyqtgraph", "0.13.7") or (
+    _setup_marimo()
+    # Experimental mode is needed for fast code paths on pyqtgraph < 0.13.7,
+    # but on PySide6 6.10+ the combination segfaults
+    if not check_version("pyqtgraph", "0.13.7") and not (
         API_NAME == "PySide6" and check_version("PySide6", "6.10.0")
     ):
-        pass
-    else:
-        # Needed for fast code paths
         setConfigOption("enableExperimental", True)
     app_kwargs = dict()
     if kwargs.get("splash", False):
@@ -2422,3 +2817,9 @@ def _init_browser(**kwargs):
     browser = MNEQtBrowser(**kwargs)
 
     return browser
+
+
+# TODO VERSION: signal to MNE-Python to use the newer scalebar checks. Can be removed
+# once MNE-Python requires mne-qt-browser >= 0.7.6
+_SCALEBARS_FIXED = True
+_SUPPORTS_OVERLAY = True

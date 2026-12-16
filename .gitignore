@@ -134,6 +134,6 @@ dmypy.json
 *.orig
 junit-results.xml
 .vscode/
-
-# Claude
-.claude/
+.DS_Store
+/.claude
+__marimo__/

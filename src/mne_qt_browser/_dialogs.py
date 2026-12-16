@@ -1,6 +1,7 @@
 # License: BSD-3-Clause
 # Copyright the MNE Qt Browser contributors.
 
+import os
 import weakref
 from collections import OrderedDict
 
@@ -14,7 +15,6 @@ from qtpy.QtCore import QSignalBlocker, Qt
 from qtpy.QtGui import QPainter, QPainterPath
 from qtpy.QtWidgets import (
     QAbstractSpinBox,
-    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -45,8 +45,9 @@ from mne_qt_browser._utils import (
     _get_channel_scaling,
     _methpartial,
     _q_font,
+    _screen,
     _screen_geometry,
-    _set_window_flags,
+    _unique_ordered_ch_types,
 )
 
 
@@ -61,7 +62,6 @@ class _BaseDialog(QDialog):
         flags=Qt.Window | Qt.Tool,
     ):
         super().__init__(main, flags)
-        _set_window_flags(self)
         self.weakmain = weakref.ref(main)
         self.widget = widget
         self.mne = main.mne
@@ -117,7 +117,6 @@ class _ChannelFig(FigureCanvasQTAgg):
         self.figure = figure
         self.mne = mne
         super().__init__(figure)
-        _set_window_flags(self)
         self.setFocusPolicy(Qt.FocusPolicy(Qt.StrongFocus | Qt.WheelFocus))
         self.setFocus()
         self._lasso_path = None
@@ -233,12 +232,10 @@ class SettingsDialog(_BaseDialog):
         layout.addItem(QSpacerItem(10, 10, QSizePolicy.Minimum, QSizePolicy.Expanding))
 
         # Get all unique channel types
-        ordered_types = self.mne.ch_types[self.mne.ch_order]
-        unique_type_idxs = np.unique(ordered_types, return_index=True)[1]
         ch_types_ordered = [
-            ordered_types[idx]
-            for idx in sorted(unique_type_idxs)
-            if ordered_types[idx] in self.mne.unit_scalings
+            ct
+            for ct in _unique_ordered_ch_types(self.mne)
+            if ct in self.mne.unit_scalings
         ]
 
         # Grid layout for channel spinboxes and settings
@@ -395,47 +392,25 @@ class SettingsDialog(_BaseDialog):
         self.weakmain()._toggle_antialiasing()
 
     def _update_monitor(self, *args, dim="height"):
-        dpr = QApplication.primaryScreen().devicePixelRatio()
-        px_height = QApplication.primaryScreen().size().height()
-        px_width = QApplication.primaryScreen().size().width()
-        if dim == "height":
-            new_ht_val = self.mon_height_spinbox.value()
-
-            # Get new dpi
-            mon_units = self.current_monitor_units
-            mon_height_inch = _convert_physical_units(
-                new_ht_val, from_unit=mon_units, to_unit="inch"
+        screen = _screen(self)
+        px_height = screen.size().height()
+        px_width = screen.size().width()
+        if dim in ("height", "width"):
+            # Pixels are square, so either dimension on its own pins down the DPI, and
+            # the other one then follows from it
+            if dim == "height":
+                px, value = px_height, self.mon_height_spinbox.value()
+            else:
+                px, value = px_width, self.mon_width_spinbox.value()
+            self.mne.dpi = px / _convert_physical_units(
+                value, from_unit=self.current_monitor_units, to_unit="inch"
             )
-            dpi = px_height / mon_height_inch  # / dpr
-
-            # Find new width of monitor
-            with QSignalBlocker(self.mon_width_spinbox):
-                mon_width = self.mne.aspect_ratio * new_ht_val
-                self.mon_width_spinbox.setValue(mon_width)
-
-            self.mne.dpi = dpi
-            self.dpi_spinbox.setValue(self.mne.dpi)
-
+            self._show_monitor_size(px_height, px_width)
             self._update_spinbox_values(ch_type="all", source="unit_change")
 
-        elif dim == "width":
-            new_wd_value = self.mon_width_spinbox.value()
-
-            # Get new dpi
-            mon_units = self.current_monitor_units
-            mon_width_inch = _convert_physical_units(
-                new_wd_value, from_unit=mon_units, to_unit="inch"
-            )
-            dpi = px_width / mon_width_inch  # / dpr
-
-            # Find new height of monitor
-            with QSignalBlocker(self.mon_height_spinbox):
-                mon_height = new_wd_value / self.mne.aspect_ratio
-                self.mon_height_spinbox.setValue(mon_height)
-
-            self.mne.dpi = dpi
-            self.dpi_spinbox.setValue(self.mne.dpi)
-
+        elif dim == "dpi":
+            self.mne.dpi = self.dpi_spinbox.value()
+            self._show_monitor_size(px_height, px_width)
             self._update_spinbox_values(ch_type="all", source="unit_change")
 
         elif dim == "unit_change":
@@ -458,53 +433,38 @@ class SettingsDialog(_BaseDialog):
 
             self.current_monitor_units = new_units
 
-        elif dim == "dpi":
-            new_value = self.dpi_spinbox.value()
-            self.mne.dpi = new_value
-            mon_units = self.current_monitor_units
-
-            with QSignalBlocker(self.mon_height_spinbox):
-                mon_height_inch = (px_height / dpr) / new_value
-                self.mon_height_spinbox.setValue(
-                    _convert_physical_units(
-                        mon_height_inch, from_unit="inch", to_unit=mon_units
-                    )
-                )
-
-            with QSignalBlocker(self.mon_width_spinbox):
-                mon_width_inch = (px_width / dpr) / new_value
-                self.mon_width_spinbox.setValue(
-                    _convert_physical_units(
-                        mon_width_inch, from_unit="inch", to_unit=mon_units
-                    )
-                )
-
-            self._update_spinbox_values(ch_type="all", source="unit_change")
-
         else:
             raise ValueError(f"Unknown dimension: {dim}")
 
+    def _show_monitor_size(self, px_height, px_width):
+        """Show the monitor size implied by self.mne.dpi, and the DPI itself."""
+        for spinbox, px in (
+            (self.mon_height_spinbox, px_height),
+            (self.mon_width_spinbox, px_width),
+        ):
+            with QSignalBlocker(spinbox):
+                # px is already in the device-independent pixels that
+                # physicalDotsPerInch counts, so no devicePixelRatio here
+                spinbox.setValue(
+                    _convert_physical_units(
+                        px / self.mne.dpi,
+                        from_unit="inch",
+                        to_unit=self.current_monitor_units,
+                    )
+                )
+        with QSignalBlocker(self.dpi_spinbox):
+            self.dpi_spinbox.setValue(self.mne.dpi)
+
     def _reset_monitor_spinboxes(self):
         """Reset monitor spinboxes to expected values."""
-        mon_units = self.mon_units_cmbx.currentText()
-
-        # Get the screen size
-        height_mm = QApplication.primaryScreen().physicalSize().height()
-        width_mm = QApplication.primaryScreen().physicalSize().width()
-
-        height_mon_units = _convert_physical_units(
-            height_mm, from_unit="mm", to_unit=mon_units
-        )
-        width_mon_units = _convert_physical_units(
-            width_mm, from_unit="mm", to_unit=mon_units
-        )
-
-        self.mne.dpi = QApplication.primaryScreen().physicalDotsPerInch()
-
-        # Set the spinbox values as such
-        self.mon_height_spinbox.setValue(height_mon_units)
-        self.mon_width_spinbox.setValue(width_mon_units)
-        self.dpi_spinbox.setValue(self.mne.dpi)
+        screen = _screen(self)
+        # physicalDotsPerInch averages the X and Y densities, which are two estimates
+        # of the same thing since pixels are square. Derive the sizes shown from that
+        # average rather than from physicalSize, which the two disagree about whenever
+        # it is rounded or, on a virtual display, invented -- otherwise re-entering a
+        # shown size would silently change the DPI.
+        self.mne.dpi = screen.physicalDotsPerInch()
+        self._show_monitor_size(screen.size().height(), screen.size().width())
 
         # Update sensitivity spinboxes
         self._update_spinbox_values(ch_type="all", source="unit_change")
@@ -542,12 +502,13 @@ class SettingsDialog(_BaseDialog):
                 if new_value == 0:
                     self.mne.scalings[ch_type] = 1e-12
                 else:
-                    scaler = 1 if self.mne.butterfly else 2
+                    # Inverse of _calc_chan_type_to_physical (the 2 is the one in
+                    # _get_y_unit_scaling)
                     self.mne.scalings[ch_type] = (
                         new_value
                         * self.mne.scale_factor
                         * _calc_data_unit_to_physical(self, units=current_units)
-                        / (scaler * self.mne.unit_scalings[ch_type])
+                        / (2 * self.mne.unit_scalings[ch_type])
                     )
 
                 with QSignalBlocker(self.ch_scaling_spinboxes[ch_type]):
@@ -559,22 +520,19 @@ class SettingsDialog(_BaseDialog):
 
             elif source == "unit_change":
                 new_unit = new_value.split()[-1]
-                ch_types = self.ch_scaling_spinboxes.keys()
-                for ch_type in ch_types:
-                    with QSignalBlocker(self.ch_sensitivity_spinboxes[ch_type]):
-                        self.ch_sensitivity_spinboxes[ch_type].setValue(
-                            _calc_chan_type_to_physical(self, ch_type, units=new_unit)
+                for this_type in self.ch_scaling_spinboxes:
+                    with QSignalBlocker(self.ch_sensitivity_spinboxes[this_type]):
+                        self.ch_sensitivity_spinboxes[this_type].setValue(
+                            _calc_chan_type_to_physical(self, this_type, units=new_unit)
                         )
 
             else:
                 raise ValueError(
-                    f"Unknown source: {source}. "
-                    f"Must be scaling or sensitivity. if specifying a new value"
+                    f"Unknown source: {repr(source)}; when passing a new value it "
+                    'must be "scaling", "sensitivity", or "unit_change"'
                 )
 
-            self.mne.scalebar_texts[ch_type].update_value()
             self.weakmain()._redraw()
-            # self.weakmain().scale_all(step=1, update_spinboxes=False)
 
         else:
             # Update all spinboxes
@@ -676,7 +634,6 @@ class ProjDialog(_BaseDialog):
     """A dialog to toggle projections."""
 
     def __init__(self, main, *, name):
-        self.external_change = True
         # Create projection layout
         super().__init__(main.window(), name=name, title="Projectors")
 
@@ -710,7 +667,10 @@ class ProjDialog(_BaseDialog):
         self.setLayout(layout)
         self.toggle_all_bt.setFocus()
         self.show()
-        self.activateWindow()  # bring to top so can interact immediately
+        if os.getenv("_MNE_BROWSER_BACK", "").lower() != "true":
+            self.activateWindow()  # bring to top so can interact immediately
+        else:
+            self.lower()  # keep out of the way instead (during tests)
 
     def _proj_changed(self, state=None, idx=None):
         # Only change if proj wasn't already applied

@@ -102,8 +102,8 @@ class AnnotationDock(QDockWidget):
         layout.addWidget(QLabel("Start:"))
         self.start_bx = QDoubleSpinBox()
         self.start_bx.setDecimals(time_decimals)
-        self.start_bx.setMinimum(0)
-        self.start_bx.setMaximum(self.mne.xmax)
+        self.start_bx.setMinimum(self.mne.first_time)
+        self.start_bx.setMaximum(self.mne.first_time + self.mne.xmax)
         self.start_bx.setSingleStep(0.05)
         self.start_bx.valueChanged.connect(self._start_changed)
         layout.addWidget(self.start_bx)
@@ -111,8 +111,10 @@ class AnnotationDock(QDockWidget):
         layout.addWidget(QLabel("Stop:"))
         self.stop_bx = QDoubleSpinBox()
         self.stop_bx.setDecimals(time_decimals)
-        self.stop_bx.setMinimum(0)
-        self.stop_bx.setMaximum(self.mne.xmax + 1 / self.mne.info["sfreq"])
+        self.stop_bx.setMinimum(self.mne.first_time)
+        self.stop_bx.setMaximum(
+            self.mne.first_time + self.mne.xmax + 1 / self.mne.info["sfreq"]
+        )
         self.stop_bx.setSingleStep(0.05)
         self.stop_bx.valueChanged.connect(self._stop_changed)
         layout.addWidget(self.stop_bx)
@@ -175,8 +177,8 @@ class AnnotationDock(QDockWidget):
         # Update related widgets
         self.weakmain()._setup_annotation_colors()
         self._update_regions_colors()
-        self._update_description_cmbx()
         self.mne.current_description = new_des
+        self._update_description_cmbx()
         self.mne.overview_bar.update_annotations()
 
     def _edit_description_selected(self, new_des):
@@ -233,11 +235,6 @@ class AnnotationDock(QDockWidget):
             # Remove from color mapping
             if rm_description in self.mne.annotation_segment_colors:
                 self.mne.annotation_segment_colors.pop(rm_description)
-
-            # Set first description in combobox to current description
-            if self.description_cmbx.count() > 0:
-                self.description_cmbx.setCurrentIndex(0)
-                self.mne.current_description = self.description_cmbx.currentText()
 
     def _remove_description_dlg(self):
         rm_description = self.description_cmbx.currentText()
@@ -327,7 +324,7 @@ class AnnotationDock(QDockWidget):
                 region.setZValue(1)
 
     def _start_changed(self):
-        start = self.start_bx.value()
+        start = self.start_bx.value() - self.mne.first_time
         sel_region = self.mne.selected_region
         stop = sel_region.getRegion()[1]
         if start <= stop:
@@ -342,10 +339,10 @@ class AnnotationDock(QDockWidget):
                 icon=QMessageBox.Critical,
                 modal=False,
             )
-            self.start_bx.setValue(sel_region.getRegion()[0])
+            self.start_bx.setValue(sel_region.getRegion()[0] + self.mne.first_time)
 
     def _stop_changed(self):
-        stop = self.stop_bx.value()
+        stop = self.stop_bx.value() - self.mne.first_time
         sel_region = self.mne.selected_region
         start = sel_region.getRegion()[0]
         if start <= stop:
@@ -356,7 +353,7 @@ class AnnotationDock(QDockWidget):
                 info_text="Stop can't be smaller than Start!",
                 icon=QMessageBox.Critical,
             )
-            self.stop_bx.setValue(sel_region.getRegion()[1])
+            self.stop_bx.setValue(sel_region.getRegion()[1] + self.mne.first_time)
 
     def _set_color(self):
         curr_descr = self.description_cmbx.currentText()
@@ -378,7 +375,7 @@ class AnnotationDock(QDockWidget):
 
     def update_values(self, region):
         """Update spinbox values from region."""
-        rgn = region.getRegion()
+        rgn = [t + self.mne.first_time for t in region.getRegion()]
         self.start_bx.setEnabled(True)
         self.stop_bx.setEnabled(True)
         with QSignalBlocker(self.start_bx):
@@ -387,15 +384,26 @@ class AnnotationDock(QDockWidget):
             self.stop_bx.setValue(rgn[1])
 
     def _update_description_cmbx(self):
-        self.description_cmbx.clear()
-        descriptions = self.weakmain()._get_annotation_labels()
-        for description in descriptions:
-            self._add_description_to_cmbx(description)
-        self.description_cmbx.setCurrentText(self.mne.current_description)
+        # Rebuilding emits currentIndexChanged (-1 on clear, 0 on the first
+        # addItem), which would clobber mne.current_description through
+        # _description_changed, so block signals and restore the selection
+        # explicitly afterwards
+        with QSignalBlocker(self.description_cmbx):
+            self.description_cmbx.clear()
+            descriptions = self.weakmain()._get_annotation_labels()
+            for description in descriptions:
+                self._add_description_to_cmbx(description)
+            self.description_cmbx.setCurrentText(self.mne.current_description)
+        if self.description_cmbx.count() > 0:
+            # Sync mne.current_description (it may no longer exist, in which
+            # case the combobox settled on the first item) and region z-values
+            self._description_changed(self.description_cmbx.currentIndex())
 
     def _update_regions_colors(self):
         for region in self.mne.regions:
             region.update_color()
+        # the label rows depend on the description order, which may have changed
+        self.weakmain()._update_label_positions()
 
     def reset(self):
         """Reset to default state."""
@@ -474,7 +482,9 @@ class ChannelAxis(AxisItem):
     def tickValues(self, minVal, maxVal, size):
         """Customize creation of axis values from visible axis range."""
         minVal, maxVal = sorted((minVal, maxVal))
-        values = list(range(round(minVal) + 1, round(maxVal)))
+        # One tick per integer y-position strictly inside the visible range (channels
+        # start at y=1, and in butterfly mode the range ends on a half unit)
+        values = list(range(int(np.floor(minVal)) + 1, int(np.ceil(maxVal))))
         tick_values = [(1, values)]
         return tick_values
 
@@ -485,12 +495,14 @@ class ChannelAxis(AxisItem):
             tick_strings = list(self.weakmain()._make_butterfly_selections_dict())
         elif self.mne.butterfly:
             _, ixs, _ = np.intersect1d(
-                DATA_CH_TYPES_ORDER, self.mne.ch_types, return_indices=True
+                DATA_CH_TYPES_ORDER,
+                self.mne.ch_types[self.mne.ch_order],
+                return_indices=True,
             )
             ixs.sort()
             tick_strings = np.array(DATA_CH_TYPES_ORDER)[ixs]
         else:
-            # Get channel names and by substracting 1 from tick values since the first
+            # Get channel names by subtracting 1 from tick values since the first
             # channel starts at y=1
             tick_strings = self.mne.ch_names[self.mne.ch_order[[v - 1 for v in values]]]
 
@@ -523,11 +535,8 @@ class ChannelAxis(AxisItem):
         """Customize mouse click events."""
         # Clean up channel texts
         if not self.mne.butterfly:
-            self.ch_texts = {
-                k: v
-                for k, v in self.ch_texts.items()
-                if k in [tr.ch_name for tr in self.mne.traces]
-            }
+            trace_names = {tr.ch_name for tr in self.mne.traces}
+            self.ch_texts = {k: v for k, v in self.ch_texts.items() if k in trace_names}
             # Get channel name from position of channel description
             ypos = event.scenePos().y()
             y_values = list(self.ch_texts.values())
@@ -681,7 +690,16 @@ class TimeAxis(AxisItem):
         else:
             # Save _spacing for later use
             self._spacing = self.tickSpacing(minVal, maxVal, size)
-            return super().tickValues(minVal, maxVal, size)
+            if self.mne.time_format == "clock":
+                return super().tickValues(minVal, maxVal, size)
+            # Put the ticks on round *displayed* times (see tickStrings)
+            offset = self.mne.first_time
+            return [
+                (spacing, [value - offset for value in values])
+                for spacing, values in super().tickValues(
+                    minVal + offset, maxVal + offset, size
+                )
+            ]
 
     def tickStrings(self, values, scale, spacing):
         """Customize strings of axis values."""
@@ -705,6 +723,7 @@ class TimeAxis(AxisItem):
                     val_str += f"{round(val_time.microsecond * 1e-6, digits)}"[1:]
                 tick_strings.append(val_str)
         else:
+            values = np.asarray(values) + self.mne.first_time
             tick_strings = super().tickStrings(values, scale, spacing)
 
         return tick_strings
@@ -782,7 +801,9 @@ class OverviewBar(QGraphicsView):
 
     def update_epoch_lines(self):
         """Update representation of epoch lines."""
-        epoch_line_pen = self.mne.mkPen(color="k", width=1)
+        # Drawn over the channel colors rather than the theme background, and those are
+        # themselves inverted, so this needs the opposite polarity of the theme
+        epoch_line_pen = self.mne.mkPen(color=_get_color("w", self.mne.dark), width=1)
         for t in self.mne.boundary_times[1:-1]:
             top_left = self._mapFromData(t, 0)
             bottom_right = self._mapFromData(t, len(self.mne.ch_order))
@@ -858,6 +879,12 @@ class OverviewBar(QGraphicsView):
     def update_annotations(self):
         """Update representation of annotations."""
         annotations = self.mne.inst.annotations
+        # Map onsets to annotation indices once (this method runs on every
+        # horizontal scroll, so avoid a full scan per rect below); for
+        # duplicate onsets keep the first index as np.where(...)[0][0] would
+        onset_to_idx = dict()
+        for annot_idx, onset in enumerate(annotations.onset):
+            onset_to_idx.setdefault(onset, annot_idx)
         # Exclude non-visible annotations
         annot_set = set(
             [
@@ -874,7 +901,7 @@ class OverviewBar(QGraphicsView):
         # Add missing onsets
         for add_onset in add_onsets:
             plot_onset = _sync_onset(self.mne.inst, add_onset)
-            annot_idx = np.argwhere(self.mne.inst.annotations.onset == add_onset)[0][0]
+            annot_idx = onset_to_idx[add_onset]
             duration = annotations.duration[annot_idx]
             description = annotations.description[annot_idx]
             color_name = self.mne.annotation_segment_colors[description]
@@ -903,7 +930,7 @@ class OverviewBar(QGraphicsView):
         # Changes
         for edit_onset in self.annotations_rect_dict:
             plot_onset = _sync_onset(self.mne.inst, edit_onset)
-            annot_idx = np.where(annotations.onset == edit_onset)[0][0]
+            annot_idx = onset_to_idx[edit_onset]
             duration = annotations.duration[annot_idx]
             rect_duration = self.annotations_rect_dict[edit_onset]["duration"]
             rect = self.annotations_rect_dict[edit_onset]["rect"]
@@ -951,15 +978,17 @@ class OverviewBar(QGraphicsView):
 
     def update_viewrange(self):
         """Update representation of viewrange."""
+        t_start = self.mne.t_start - self.mne.first_time
         if self.mne.butterfly:
-            top_left = self._mapFromData(self.mne.t_start, 0)
+            # all channels are shown, and the overview bar is scaled by channel count
+            top_left = self._mapFromData(t_start, 0)
             bottom_right = self._mapFromData(
-                self.mne.t_start + self.mne.duration, self.mne.ymax
+                t_start + self.mne.duration, len(self.mne.ch_order)
             )
         else:
-            top_left = self._mapFromData(self.mne.t_start, self.mne.ch_start)
+            top_left = self._mapFromData(t_start, self.mne.ch_start)
             bottom_right = self._mapFromData(
-                self.mne.t_start + self.mne.duration,
+                t_start + self.mne.duration,
                 self.mne.ch_start + self.mne.n_channels,
             )
         rect = QRectF(top_left, bottom_right)
@@ -1023,7 +1052,7 @@ class OverviewBar(QGraphicsView):
         # This temporarily circumvents a bug, which only appears on Windows and when
         # pyqt>=5.14.2 is installed from conda-forge. It leads to receiving
         # mouseMoveEvents all the time when the Mouse is moved through the OverviewBar,
-        # even when now MouseBUtton is pressed. Dragging the mouse on OverviewBar is
+        # even when no MouseButton is pressed. Dragging the mouse on OverviewBar is
         # then not possible anymore.
         if not platform.system() == "Windows":
             self._set_range_from_pos(event.pos())
@@ -1070,8 +1099,11 @@ class OverviewBar(QGraphicsView):
                 top_left = self._mapFromData(epo_t, 0)
                 bottom_right = self._mapFromData(epo_t, len(self.mne.ch_order))
                 epoch_line.setLine(QLineF(top_left, bottom_right))
-            # Resize bad rects
-            for epo_idx, epoch_rect in self.bad_epoch_rect_dict.items():
+            # Resize bad rects (keyed by epoch number, which only matches the
+            # position in boundary_times when no epochs were dropped)
+            selection = self.mne.inst.selection.tolist()
+            for epo_num, epoch_rect in self.bad_epoch_rect_dict.items():
+                epo_idx = selection.index(epo_num)
                 start, stop = self.mne.boundary_times[epo_idx : epo_idx + 2]
                 top_left = self._mapFromData(start, 0)
                 bottom_right = self._mapFromData(stop, len(self.mne.ch_order))
@@ -1097,9 +1129,10 @@ class OverviewBar(QGraphicsView):
             self.v_line.setLine(QLineF(top_left, bottom_right))
 
         # Update viewrange rect
-        top_left = self._mapFromData(self.mne.t_start, self.mne.ch_start)
+        t_start = self.mne.t_start - self.mne.first_time
+        top_left = self._mapFromData(t_start, self.mne.ch_start)
         bottom_right = self._mapFromData(
-            self.mne.t_start + self.mne.duration,
+            t_start + self.mne.duration,
             self.mne.ch_start + self.mne.n_channels,
         )
         self.viewrange_rect.setRect(QRectF(top_left, bottom_right))
@@ -1274,8 +1307,10 @@ class TimeScrollBar(BaseScrollBar):
             self.setPageStep(self.mne.n_epochs)
             self.setMaximum(len(self.mne.inst) - self.mne.n_epochs)
         else:
-            self.setPageStep(int(self.mne.duration))
             self.step_factor = self.mne.scroll_sensitivity / self.mne.duration
+            # One page (the visible duration) in scrollbar units, so that the
+            # slider length matches the visible fraction of the recording
+            self.setPageStep(int(self.mne.duration * self.step_factor))
             self.setMaximum(int((self.mne.xmax - self.mne.duration) * self.step_factor))
 
     def _update_scroll_sensitivity(self):

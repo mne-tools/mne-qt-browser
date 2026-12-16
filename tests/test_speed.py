@@ -8,20 +8,43 @@ from time import perf_counter
 import mne
 import numpy as np
 import pytest
+from mne.utils import check_version
 from qtpy.QtCore import QTimer
 
 from mne_qt_browser._pg_figure import _methpartial
 from mne_qt_browser.figure import MNEQtBrowser
 
-try:
-    import OpenGL  # noqa
-except Exception as exc:
-    has_gl = False
-    reason = str(exc)
+# pyqtgraph 0.14 dropped the PyOpenGL requirement for OpenGL rendering, so it is only
+# needed on older versions (see the check in _pg_figure.py).
+if check_version("pyqtgraph", "0.14"):
+    has_gl, reason = True, ""
 else:
-    has_gl = True
-    reason = ""
-gl_mark = pytest.mark.skipif(not has_gl, reason=f"Requires PyOpengl (got {reason})")
+    try:
+        import OpenGL  # noqa
+    except Exception as exc:
+        has_gl, reason = False, str(exc)
+    else:
+        has_gl, reason = True, ""
+gl_mark = pytest.mark.skipif(
+    not has_gl, reason=f"pyqtgraph < 0.14 requires PyOpenGL (got {reason})"
+)
+
+
+# ``use_opengl=False`` and ``precompute=False`` are the same configuration, so one
+# run of it serves as the baseline that both comparisons are read against.
+BENCHMARK_PARAMS = [
+    pytest.param(
+        {"use_opengl": False, "precompute": False},
+        id="use_opengl=False,precompute=False",
+    ),
+    pytest.param(
+        {"use_opengl": True, "precompute": False},
+        id="use_opengl=True",
+        marks=gl_mark,
+    ),
+    pytest.param({"precompute": True, "use_opengl": False}, id="precompute=True"),
+    pytest.param({}, id="defaults"),
+]
 
 
 class _Benchmark:
@@ -102,20 +125,7 @@ class _Benchmark:
 
 
 @pytest.mark.benchmark
-@pytest.mark.parametrize(
-    "benchmark_param",
-    [
-        pytest.param({"use_opengl": False, "precompute": False}, id="use_opengl=False"),
-        pytest.param(
-            {"use_opengl": True, "precompute": False},
-            id="use_opengl=True",
-            marks=gl_mark,
-        ),
-        pytest.param({"precompute": False, "use_opengl": False}, id="precompute=False"),
-        pytest.param({"precompute": True, "use_opengl": False}, id="precompute=True"),
-        pytest.param({}, id="defaults"),
-    ],
-)
+@pytest.mark.parametrize("benchmark_param", BENCHMARK_PARAMS)
 def test_scroll_speed_raw(raw_orig, benchmark_param, store, pg_backend, request, qapp):
     """Test the speed of a parameter."""
     # Remove spaces and get params with values
@@ -126,20 +136,7 @@ def test_scroll_speed_raw(raw_orig, benchmark_param, store, pg_backend, request,
 
 
 @pytest.mark.benchmark
-@pytest.mark.parametrize(
-    "benchmark_param",
-    [
-        pytest.param({"use_opengl": False, "precompute": False}, id="use_opengl=False"),
-        pytest.param(
-            {"use_opengl": True, "precompute": False},
-            id="use_opengl=True",
-            marks=gl_mark,
-        ),
-        pytest.param({"precompute": False, "use_opengl": False}, id="precompute=False"),
-        pytest.param({"precompute": True, "use_opengl": False}, id="precompute=True"),
-        pytest.param({}, id="defaults"),
-    ],
-)
+@pytest.mark.parametrize("benchmark_param", BENCHMARK_PARAMS)
 def test_scroll_speed_epochs_unicolor(
     raw_orig, benchmark_param, store, pg_backend, request, qapp
 ):
@@ -155,20 +152,7 @@ def test_scroll_speed_epochs_unicolor(
 
 
 @pytest.mark.benchmark
-@pytest.mark.parametrize(
-    "benchmark_param",
-    [
-        pytest.param({"use_opengl": False, "precompute": False}, id="use_opengl=False"),
-        pytest.param(
-            {"use_opengl": True, "precompute": False},
-            id="use_opengl=True",
-            marks=gl_mark,
-        ),
-        pytest.param({"precompute": False, "use_opengl": False}, id="precompute=False"),
-        pytest.param({"precompute": True, "use_opengl": False}, id="precompute=True"),
-        pytest.param({}, id="defaults"),
-    ],
-)
+@pytest.mark.parametrize("benchmark_param", BENCHMARK_PARAMS)
 def test_scroll_speed_epochs_multicolor(
     raw_orig, benchmark_param, store, pg_backend, request, qapp
 ):

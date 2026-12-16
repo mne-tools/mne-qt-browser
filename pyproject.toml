@@ -21,9 +21,8 @@ dependencies = [
   "matplotlib",
   "qtpy",
   "scooby",
-  "mne>=1.0",
+  "mne>=1.8",
   "pyqtgraph>=0.12.3",
-  "pyopengl; platform_system=='Darwin'",
   "packaging",
   "darkdetect",
   "qdarkstyle",
@@ -38,9 +37,8 @@ tests = [
   "pytest-cov",
   "pytest-timeout",
   "scikit-learn",
-  "pytest-harvest",
-  "pytest-error-for-skips",
   "sphinx-gallery",
+  "refleak >=0.2.1",
 ]
 
 [project.urls]
@@ -53,6 +51,7 @@ exclude = [
   "/.*",
   "/*.yml",
   "/screenshot.png",
+  "/CLAUDE.md",
   "/CONTRIBUTING.md",
   "/tests",
 ] # tracked by git, but we don't want to ship those files
