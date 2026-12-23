@@ -1043,8 +1043,16 @@ def test_show_first_samp(pg_backend, precompute, show_first_samp):
         )
         labels = fig.mne.time_axis.tickStrings(values, 1, spacing)
         assert_allclose([float(label) for label in labels], values + offset)
+    times = list()
+    if pg_backend._UI_EVENTS:  # TODO VERSION: linking needs MNE-Python >= 1.14
+        mne.viz.ui_events.subscribe(
+            fig, "time_change", lambda event: times.append(event.time)
+        )
     fig._add_vline(3.5)
     assert fig.mne.vline.label.toPlainText() == f"{display_time:.3f} s"
+    assert times == []  # only a vline set by the user is published, in raw.times
+    fig.mne.vline.sigPositionChangeFinished.emit(fig.mne.vline)  # end of a drag
+    assert times == ([pytest.approx(3.5)] if pg_backend._UI_EVENTS else [])
     fig.mne.crosshair_enabled = True
     fig._mouse_moved(fig.mne.viewbox.mapViewToScene(QPointF(3.5, 1.0)))
     assert fig.statusBar().currentMessage().startswith(f"x={display_time:.3f} s,")
@@ -1072,6 +1080,8 @@ def test_show_first_samp(pg_backend, precompute, show_first_samp):
     _check_view_start(fig, 4.0, offset)
     assert fig._get_start_stop() == (40, 50)
     assert_allclose(fig.mne.traces[0].xData, raw.times[40 : 50 + pad])
+    fig.close()
+    assert fig not in mne.viz.ui_events._event_channels
 
 
 def _trace_alphas(fig):
