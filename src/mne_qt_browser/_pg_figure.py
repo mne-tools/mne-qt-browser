@@ -87,6 +87,8 @@ from mne_qt_browser._graphic_items import (
     EventLine,
     ScaleBar,
     ScaleBarText,
+    TimeScaleBar,
+    TimeScaleBarText,
     VLine,
 )
 from mne_qt_browser._utils import (
@@ -977,6 +979,12 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
             scale_bar_text = ScaleBarText(self.mne, ch_type)
             self.mne.scalebar_texts[ch_type] = scale_bar_text
             self.mne.plt.addItem(scale_bar_text)
+
+        if self.mne.is_epochs:
+            self.mne.scalebars["time"] = TimeScaleBar(self.mne)
+            self.mne.plt.addItem(self.mne.scalebars["time"])
+            self.mne.scalebar_texts["time"] = TimeScaleBarText(self.mne)
+            self.mne.plt.addItem(self.mne.scalebar_texts["time"])
 
         self._set_scalebars_visible(self.mne.scalebars_visible)
 
@@ -2453,7 +2461,11 @@ class MNEQtBrowser(BrowserBase, QMainWindow, metaclass=_PGMetaClass):  # type: i
         return list(ax.get_labels())
 
     def _get_scale_bar_texts(self):
-        return tuple(t.toPlainText() for t in self.mne.scalebar_texts.values())
+        return tuple(
+            t.toPlainText()
+            for ch_type, t in self.mne.scalebar_texts.items()
+            if ch_type != "time"
+        )
 
     def show(self):  # noqa: D102
         # Set raise_window like Matplotlib if possible
