@@ -899,6 +899,64 @@ class ScaleBarText(BaseScaleBar, TextItem):  # noqa: D101
         self.setPos(x, y)
 
 
+class TimeScaleBar(BaseScaleBar, QGraphicsLineItem):
+    """Horizontal scale bar showing half an epoch (epochs only)."""
+
+    def __init__(self, mne):
+        BaseScaleBar.__init__(self, mne, "time")
+        QGraphicsLineItem.__init__(self)
+
+        self.setZValue(_Z_SCALEBAR)
+        pen = self.mne.mkPen(color=_get_color("#AA3377", self.mne.dark), width=5)
+        pen.setCapStyle(Qt.FlatCap)
+        self.setPen(pen)
+        self.update_y_position()
+
+    def _is_visible(self):
+        return True
+
+    def _get_ypos(self):
+        # below the last visible channel
+        self.ypos = self.mne.ch_start + self.mne.n_channels + 0.5
+
+    def _set_position(self, x, y):
+        self.setLine(QLineF(x, y, x + self.mne.epoch_dur / 2, y))
+
+    def get_xdata(self):
+        """Get x-data for tests."""
+        line = self.line()
+        return line.x1(), line.x2()
+
+
+class TimeScaleBarText(BaseScaleBar, TextItem):
+    """Label of the time scale bar (epochs only)."""
+
+    def __init__(self, mne):
+        BaseScaleBar.__init__(self, mne, "time")
+        TextItem.__init__(
+            self, color=_get_color("#AA3377", self.mne.dark), anchor=(0, 1)
+        )
+
+        self.setFont(_q_font(10))
+        self.setZValue(_Z_SCALEBAR_TEXT)
+
+        self.update_value()
+        self.update_y_position()
+
+    def _is_visible(self):
+        return True
+
+    def _get_ypos(self):
+        self.ypos = self.mne.ch_start + self.mne.n_channels + 0.5
+
+    def update_value(self):
+        """Update value of TimeScaleBarText."""
+        self.setText(f"{_simplify_float(self.mne.epoch_dur / 2)} s")
+
+    def _set_position(self, x, y):
+        self.setPos(x, y)
+
+
 class SingleChannelAnnot(FillBetweenItem):
     def __init__(self, mne, weakmain, annot, ch_name):
         self.weakmain = weakmain

@@ -1400,3 +1400,23 @@ def test_pg_overlay(raw_orig, pg_backend):
             (tr.get_ydata() >= tr.ypos - 0.5) & (tr.get_ydata() <= tr.ypos + 0.5)
         )
     fig_c.close()
+
+
+def test_epochs_time_scalebar(raw_orig, pg_backend):
+    """Test the time scalebar of the epochs browser."""
+    epochs = mne.make_fixed_length_epochs(raw_orig, duration=1.0, preload=True)
+    fig = epochs.plot(splash=False)
+    bar = fig.mne.scalebars["time"]
+    x1, x2 = bar.get_xdata()
+    assert_allclose(x2 - x1, fig.mne.epoch_dur / 2)
+    assert fig.mne.scalebar_texts["time"].toPlainText().endswith(" s")
+    assert not any(t.endswith(" s") for t in fig._get_scale_bar_texts())
+    # it follows the view when scrolling
+    fig._fake_keypress("right")
+    assert_allclose(bar.get_xdata()[0], fig.mne.t_start - fig.mne.first_time)
+    # and toggles with the other scalebars
+    fig._fake_keypress("s")
+    assert not bar.isVisible()
+    # raw data have no time scalebar
+    fig = raw_orig.plot(splash=False)
+    assert "time" not in fig.mne.scalebars
